@@ -999,42 +999,22 @@ private fun saveInternetContactFromQr(
     if (peerUid.isEmpty() || peerKey.isEmpty()) return null
     val name = overrideName?.takeIf { it.isNotBlank() }
         ?: data.name?.trim()?.takeIf { it.isNotBlank() }
-    // Reuse an existing thread whenever possible: match by the QR's Bluetooth identifiers, else by
-    // the peer's uid (a contact we already stamped), else by NAME for an old contact that has no
-    // internet identity yet (this "heals" a legacy Bluetooth/RFCOMM contact — e.g. one keyed by MAC
-    // address — so re-scanning enables internet on it instead of spawning a duplicate chat).
-    val existing = findStoredContactForQr(context, data, expectedName = name)
+    // Reuse an existing thread only by verified identifiers (session code / peerUid), never by
+    // display name, and enforce the shared identity-pinning guard before modifying any existing row.
+    val existing = findStoredContactForQr(context, data, expectedName = null)
         ?: getContactByPeerUid(context, peerUid)
-        ?: name?.let { targetName ->
-            runCatching { getContacts(context) }.getOrNull()?.firstOrNull { c ->
-                c.peerUid.isBlank() && c.name.equals(targetName, ignoreCase = true)
-            }
-        }
-    val contact = if (existing != null) {
-        existing.copy(
-            name = name ?: existing.name,
-            peerUid = peerUid,
-            peerPublicKey = peerKey,
-            peerIsChild = data.peerIsChild,
-            aesKey = existing.aesKey.ifBlank { data.aesKey.trim() }
-        )
-    } else {
-        val myUid = FirebaseAuth.getInstance().currentUser?.uid?.trim().orEmpty()
-        val conversationId = if (myUid.isNotEmpty()) {
-            InternetConversation.pairId(myUid, peerUid)
-        } else {
-            data.sessionCode.trim()
-        }
-        Contact(
-            name = name ?: context.getString(R.string.qr_contact_fallback_name),
-            aesKey = data.aesKey.trim(),
-            offlineKeyVersion = 1,
-            sessionCode = conversationId,
-            peerUid = peerUid,
-            peerPublicKey = peerKey,
-            peerIsChild = data.peerIsChild
-        )
-    }
+    val myUid = FirebaseAuth.getInstance().currentUser?.uid?.trim().orEmpty()
+    val contact = com.auralis.crisisconnect.messaging.QrContactIntroduction.resolveInternetFallback(
+        owner = myUid,
+        peerUid = peerUid,
+        peerPublicKey = peerKey,
+        scannedQrKey = data.aesKey,
+        fallbackSessionCode = data.sessionCode,
+        name = name,
+        fallbackName = context.getString(R.string.qr_contact_fallback_name),
+        peerIsChild = data.peerIsChild,
+        existing = existing,
+    ) ?: return null
     saveContact(context, contact, analyticsSource = "qr")
     return contact.sessionCode to (existing != null)
 }

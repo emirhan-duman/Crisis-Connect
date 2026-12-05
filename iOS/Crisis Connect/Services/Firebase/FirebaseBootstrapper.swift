@@ -144,16 +144,15 @@ final class FirebaseBootstrapper {
         let preservedAgency = (existingSnapshot?.get("agency") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Passive launch-time sync: only seed username when the cloud has none. A name saved on
-        // the web panel or Android must not be overwritten by this device's local cache — only an
-        // explicit edit in the profile editor (ProfileViewModel) pushes a new name.
-        let remoteUsername = ((existingSnapshot?.get("username") as? String) ?? "")
+        // Passive launch-time sync: only seed displayName when the cloud has none. Reserved
+        // usernames are managed server-side via claimUsername and locked in Firestore rules.
+        let remoteDisplayName = ((existingSnapshot?.get("displayName") as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if remoteUsername.isEmpty {
+        if remoteDisplayName.isEmpty {
             if !fullName.isEmpty {
-                fields["username"] = fullName
+                fields["displayName"] = fullName
             } else if let displayName = user.displayName, !displayName.isEmpty {
-                fields["username"] = displayName
+                fields["displayName"] = displayName
             }
         }
         if !email.isEmpty {
@@ -198,7 +197,7 @@ final class FirebaseBootstrapper {
         }
 
         secureStore.saveUid(user.uid)
-        CrashReporter.updateContext()
+        CrashReporter.updateCurrentUser(uid: user.uid)
         await ensureUserDocument(for: user)
         await PrivacyRemoteSync.syncProfileDetails()
         _ = await refreshRescueAccess()
@@ -217,14 +216,15 @@ final class FirebaseBootstrapper {
         guard let user = auth.currentUser, !user.isAnonymous else {
             if let cachedRescueRole {
                 secureStore.saveRole(cachedRescueRole)
-                CrashReporter.updateContext(
+                CrashReporter.updateCurrentUser(
+                    uid: secureStore.loadUid(),
                     role: cachedRescueRole,
                     certificateReady: true
                 )
                 return RescueAccessState(role: cachedRescueRole, certificateReady: true)
             }
             secureStore.clearRole()
-            CrashReporter.updateContext(role: "user", certificateReady: false)
+            CrashReporter.updateCurrentUser(uid: secureStore.loadUid(), role: "user", certificateReady: false)
             return RescueAccessState(role: "user", certificateReady: false)
         }
 
@@ -236,33 +236,33 @@ final class FirebaseBootstrapper {
             let warmed = await warmUpCertificateWithBanner()
             let hasStoredCertificate = await securityRepository.hasUsableStoredCertificate(allowExpired: false)
             let certificateReady = warmed || hasStoredCertificate
-            CrashReporter.updateContext(role: role, certificateReady: certificateReady)
+            CrashReporter.updateCurrentUser(uid: user.uid, role: role, certificateReady: certificateReady)
             return RescueAccessState(role: role, certificateReady: certificateReady)
 
         case .unauthorized:
             secureStore.clearRole()
             securityRepository.clearStoredCertificate()
-            CrashReporter.updateContext(role: "user", certificateReady: false)
+            CrashReporter.updateCurrentUser(uid: user.uid, role: "user", certificateReady: false)
             return RescueAccessState(role: "user", certificateReady: false)
 
         case .unauthenticated:
             if let cachedRescueRole {
                 secureStore.saveRole(cachedRescueRole)
-                CrashReporter.updateContext(role: cachedRescueRole, certificateReady: true)
+                CrashReporter.updateCurrentUser(uid: user.uid, role: cachedRescueRole, certificateReady: true)
                 return RescueAccessState(role: cachedRescueRole, certificateReady: true)
             }
             secureStore.clearRole()
-            CrashReporter.updateContext(role: "user", certificateReady: false)
+            CrashReporter.updateCurrentUser(uid: user.uid, role: "user", certificateReady: false)
             return RescueAccessState(role: "user", certificateReady: false)
 
         case .failure:
             if let cachedRescueRole {
                 secureStore.saveRole(cachedRescueRole)
-                CrashReporter.updateContext(role: cachedRescueRole, certificateReady: true)
+                CrashReporter.updateCurrentUser(uid: user.uid, role: cachedRescueRole, certificateReady: true)
                 return RescueAccessState(role: cachedRescueRole, certificateReady: true)
             }
             secureStore.clearRole()
-            CrashReporter.updateContext(role: "user", certificateReady: false)
+            CrashReporter.updateCurrentUser(uid: user.uid, role: "user", certificateReady: false)
             return RescueAccessState(role: "user", certificateReady: false)
         }
     }

@@ -1,6 +1,7 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
-import { requireUid, resolveCallerRoleKey, MANAGER_ROLE_KEYS } from "./callerRole";
+import { requireUid, resolveVerifiedCallerContext, MANAGER_ROLE_KEYS } from "./callerRole";
+import { normalizeAgencyPanelId, resolveAgencyMessagingPanelId } from "../messaging/agencyMembership";
 
 const MAX_LIMIT = 100;
 
@@ -81,28 +82,66 @@ export const listCertificates = onCall(
       throw new HttpsError("invalid-argument", "scope must be 'self' or 'all'.");
     }
 
-    const callerRole = await resolveCallerRoleKey(request, callerUid);
-    if (!MANAGER_ROLE_KEYS.has(callerRole)) {
+    const caller = await resolveVerifiedCallerContext(request, callerUid, { requireVerified: false });
+    if (!MANAGER_ROLE_KEYS.has(caller.role)) {
       throw new HttpsError(
         "permission-denied",
         "Only admin or authority roles may list all certificates."
       );
     }
+    if (!caller.isPlatformAdmin && !caller.agencySlug) {
+      throw new HttpsError(
+        "permission-denied",
+        "Caller has no assigned agency scope."
+      );
+    }
 
+    const fetchLimit = caller.isPlatformAdmin ? limit + 1 : Math.min(300, Math.max(limit * 4, 100));
     let query = db
       .collection("certificates")
       .orderBy("issuedAtMs", "desc")
-      .limit(limit + 1);
+      .limit(fetchLimit);
     if (statusFilter === "active" || statusFilter === "revoked") {
       query = db
         .collection("certificates")
         .where("status", "==", statusFilter)
         .orderBy("issuedAtMs", "desc")
-        .limit(limit + 1);
+        .limit(fetchLimit);
     }
 
     const snap = await query.get();
-    const docs = snap.docs;
+    let docs = snap.docs;
+
+    if (!caller.isPlatformAdmin && caller.agencySlug) {
+      // Scope non-platform-admin managers strictly to their own agency's certificates.
+      const missingOwnerUids = new Set<string>();
+      for (const doc of docs) {
+        const raw = doc.data() as Record<string, unknown>;
+        const stampedSlug = normalizeAgencyPanelId(raw.agencySlug);
+        if (!stampedSlug && typeof raw.ownerUid === "string" && raw.ownerUid) {
+          missingOwnerUids.add(raw.ownerUid);
+        }
+      }
+      const ownerAgencyByUid = new Map<string, string | null>();
+      if (missingOwnerUids.size > 0) {
+        const refs = [...missingOwnerUids].map((u) => db.doc(`users/${u}`));
+        const userSnaps = await db.getAll(...refs);
+        for (const uSnap of userSnaps) {
+          ownerAgencyByUid.set(
+            uSnap.id,
+            uSnap.exists ? resolveAgencyMessagingPanelId(uSnap.data() as Record<string, unknown>) : null
+          );
+        }
+      }
+      docs = docs.filter((doc) => {
+        const raw = doc.data() as Record<string, unknown>;
+        const stampedSlug = normalizeAgencyPanelId(raw.agencySlug);
+        const ownerUid = typeof raw.ownerUid === "string" ? raw.ownerUid : "";
+        const targetSlug = stampedSlug ?? ownerAgencyByUid.get(ownerUid) ?? null;
+        return targetSlug === caller.agencySlug;
+      });
+    }
+
     const trimmed = docs.slice(0, limit);
     const hasMore = docs.length > limit;
     let items = trimmed.map((doc) => summarize(doc.id, doc.data() as Record<string, unknown>));

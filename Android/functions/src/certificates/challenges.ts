@@ -1,7 +1,7 @@
 import { onCall, HttpsError, CallableRequest } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
-import { requireUid, resolveCallerRoleKey, CERT_ELIGIBLE_ROLE_KEYS } from "./callerRole";
+import { requireUid, resolveVerifiedCallerContext, CERT_ELIGIBLE_ROLE_KEYS } from "./callerRole";
 
 const NONCE_TTL_MS = 5 * 60 * 1000;
 const NONCE_BYTES = 32;
@@ -9,11 +9,11 @@ const RESCUE_DEVICE_ID_REGEX = /^cc-[0-9a-f]{24}$/;
 
 async function assertCertEligible(request: CallableRequest<unknown>): Promise<string> {
   const uid = requireUid(request);
-  const role = await resolveCallerRoleKey(request, uid);
-  if (!CERT_ELIGIBLE_ROLE_KEYS.has(role)) {
+  const caller = await resolveVerifiedCallerContext(request, uid, { requireVerified: true });
+  if (!CERT_ELIGIBLE_ROLE_KEYS.has(caller.role)) {
     throw new HttpsError(
       "permission-denied",
-      "Only admin or fieldteam roles may request attestation challenges."
+      "Only verified admin or fieldteam roles may request attestation challenges."
     );
   }
   return uid;

@@ -29,7 +29,7 @@ class QrContactIntroductionTest {
         assertEquals(InternetConversation.pairId("scanner", "display-owner"), contact.sessionCode)
         assertFalse(contact.verified)
         assertEquals(1, contact.offlineKeyVersion)
-        assertEquals(qrKey, contact.aesKey)
+        assertEquals("", contact.aesKey)
     }
 
     @Test fun `an unknown sender without possession of the shared QR cannot add itself`() {
@@ -90,5 +90,62 @@ class QrContactIntroductionTest {
 
     @Test fun `a nameless scanner is still immediately visible with a fallback name`() {
         assertEquals("Unknown", accept(payload.put("name", " "))?.name)
+    }
+
+    @Test fun `a live QR cannot hijack an older contact with no stored offline key`() {
+        val legacyKeyless = Contact(name = "Trusted Older Contact", sessionCode = "legacy:old",
+            remoteSessionCode = "SCAN01", aesKey = "", verified = false)
+        assertNull(accept(existing = legacyKeyless))
+    }
+
+    @Test fun `internet fallback never stores an unverified offline key on a new contact`() {
+        val contact = QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "peer-uid", peerPublicKey = "peer-pub",
+            scannedQrKey = qrKey, fallbackSessionCode = "SCAN01", name = "Alice",
+            fallbackName = "Unknown", peerIsChild = false, existing = null
+        )!!
+        assertEquals("", contact.aesKey)
+        assertEquals(1, contact.offlineKeyVersion)
+        assertEquals("peer-uid", contact.peerUid)
+        assertEquals("peer-pub", contact.peerPublicKey)
+    }
+
+    @Test fun `internet fallback rejects overwriting pinned identity or keyless legacy contact`() {
+        val pinned = Contact(name = "Alice", sessionCode = "pair", peerUid = "alice-uid",
+            peerPublicKey = "alice-pub", aesKey = "")
+        assertNull(QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "attacker-uid", peerPublicKey = "attacker-pub",
+            scannedQrKey = qrKey, fallbackSessionCode = "SCAN01", name = "Alice",
+            fallbackName = "Unknown", peerIsChild = false, existing = pinned
+        ))
+        assertNull(QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "alice-uid", peerPublicKey = "attacker-pub",
+            scannedQrKey = qrKey, fallbackSessionCode = "SCAN01", name = "Alice",
+            fallbackName = "Unknown", peerIsChild = false, existing = pinned
+        ))
+        val keylessLegacy = Contact(name = "Bob", sessionCode = "legacy:bob", remoteSessionCode = "SCAN01", aesKey = "")
+        assertNull(QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "attacker-uid", peerPublicKey = "attacker-pub",
+            scannedQrKey = qrKey, fallbackSessionCode = "SCAN01", name = "Bob",
+            fallbackName = "Unknown", peerIsChild = false, existing = keylessLegacy
+        ))
+    }
+
+    @Test fun `internet fallback heals legacy BLE contact only when paired key matches`() {
+        val legacyBle = Contact(name = "Bob", sessionCode = "ble:bob", remoteSessionCode = "SCAN01", aesKey = qrKey, verified = true)
+        assertNull(QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "attacker-uid", peerPublicKey = "attacker-pub",
+            scannedQrKey = Base64.getEncoder().encodeToString(ByteArray(32)),
+            fallbackSessionCode = "SCAN01", name = "Bob", fallbackName = "Unknown",
+            peerIsChild = false, existing = legacyBle
+        ))
+        val healed = QrContactIntroduction.resolveInternetFallback(
+            owner = "owner-uid", peerUid = "bob-uid", peerPublicKey = "bob-pub",
+            scannedQrKey = qrKey, fallbackSessionCode = "SCAN01", name = "Bob",
+            fallbackName = "Unknown", peerIsChild = false, existing = legacyBle
+        )!!
+        assertEquals("bob-uid", healed.peerUid)
+        assertEquals("bob-pub", healed.peerPublicKey)
+        assertEquals(qrKey, healed.aesKey)
     }
 }

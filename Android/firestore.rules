@@ -5,6 +5,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Public demo identity: it is permanently confined to the synthetic demo
+    // tenant and all browser writes are denied (including direct SDK writes).
+    function isDemoUser() {
+      return isSignedIn() && request.auth.uid == "8blrCEoszTWBVWb3lA1TnbSn7aJ3";
+    }
+
     function userDoc() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
@@ -44,6 +50,35 @@ service cloud.firestore {
       );
     }
 
+    function validMessageReceipt(receiptId) {
+      return receiptId.split("__").size() == 2
+        && receiptId.split("__")[0] == request.auth.uid
+        && request.resource.data.viewerUid == request.auth.uid
+        && request.resource.data.partnerUid == receiptId.split("__")[1]
+        && request.resource.data.deliveredAt is int
+        && request.resource.data.deliveredAt > 0
+        && (
+          !("at" in request.resource.data)
+          || (
+            request.resource.data.at is int
+            && request.resource.data.at > 0
+            && request.resource.data.deliveredAt >= request.resource.data.at
+          )
+        )
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function messageReceiptMovesForward() {
+      return (
+          !("deliveredAt" in resource.data)
+          || request.resource.data.deliveredAt >= resource.data.deliveredAt
+        )
+        && (
+          !("at" in resource.data)
+          || request.resource.data.at >= resource.data.at
+        );
+    }
+
     // Phase 3 enforcement: the server keeps a denormalized copy of the
     // user's assigned org-chart role permissions at users/{uid}.orgRole
     // (rules cannot query orgNodes by linkedUid themselves). A resolved
@@ -69,10 +104,30 @@ service cloud.firestore {
         && !(("globalDashboardAccess" in userDoc()) && userDoc().globalDashboardAccess == true);
     }
 
+    // Pilot staff may use mobile member endpoints, but only manager roles
+    // can use Hub data. Use trusted membership fields; defaults are UI preferences.
+    function isTeamLewisMembership(value) {
+      return value is string && value.lower().matches('^ *team[ _-]+lewis *$');
+    }
+
+    function hasTeamLewisMembership(profile) {
+      let panel = profile.get("panelId", profile.get("agencySlug", profile.get("agencyKey", null)));
+      return isTeamLewisMembership(panel)
+        || (panel == null && isTeamLewisMembership(profile.get("agencyName", profile.get("agency",
+          profile.get("authority", profile.get("institution", profile.get("organization", null)))))));
+    }
+
+    function isHubDashboardRole(profile) {
+      return isAuthorityRole(profile.role) || isAdminRole(profile.role)
+        || (isFieldTeamRole(profile.role) && !hasTeamLewisMembership(profile));
+    }
+
     function hasDashboardAccess() {
-      return isSignedIn()
+      return (isDemoUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid)))
+        || (isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && isDashboardRole(userDoc().role)
+        && isHubDashboardRole(userDoc())
         && (
           !("dashboardAccess" in userDoc())
           || userDoc().dashboardAccess == true
@@ -82,16 +137,18 @@ service cloud.firestore {
             && userDoc().dashboardAccess.lower() in ["true", "1", "yes", "on", "enabled"]
           )
         )
-        && !orgRoleDeniesDashboard();
+        && !orgRoleDeniesDashboard());
     }
 
     function isDashboardAdminUser() {
-      return hasDashboardAccess()
+      return !isDemoUser()
+        && hasDashboardAccess()
         && isAdminRole(userDoc().role);
     }
 
     function isPlatformAdminUser() {
-      return isDashboardAdminUser()
+      return !isDemoUser()
+        && isDashboardAdminUser()
         && (
           (("platformAdmin" in userDoc()) && userDoc().platformAdmin == true)
           || (("globalDashboardAccess" in userDoc()) && userDoc().globalDashboardAccess == true)
@@ -99,7 +156,8 @@ service cloud.firestore {
     }
 
     function isDashboardAccessManager() {
-      return hasDashboardAccess()
+      return !isDemoUser()
+        && hasDashboardAccess()
         && (
           isAdminRole(userDoc().role)
           || isAuthorityRole(userDoc().role)
@@ -107,14 +165,16 @@ service cloud.firestore {
     }
 
     function hasRescueClaim() {
-      return isSignedIn()
+      return !isDemoUser()
+        && isSignedIn()
         && request.auth.token is map
         && "role" in request.auth.token
         && isRescueRole(request.auth.token.role);
     }
 
     function hasRescueProfileRole() {
-      return isSignedIn()
+      return !isDemoUser()
+        && isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && isRescueRole(userDoc().role)
         && userDoc().verified == true;
@@ -134,6 +194,32 @@ service cloud.firestore {
       return userDoc().agencyKey;
     }
 
+    // Canonical panel membership used by server-side roster resolution and newly-created dashboard
+    // accounts. `panelId` is authoritative when present; legacy clients may still carry only one of
+    // the older agency key fields. Call signaling must accept the same identity set as the directory,
+    // otherwise a valid search result rings locally but its offer is rejected before delivery.
+    function currentUserPanelId() {
+      let data = userDoc();
+      return isDemoUser()
+        ? "cc-demo-sandbox-8blrceosztwbvwb3la1tnbsn7aj3"
+        : (("panelId" in data && data.panelId is string)
+        ? data.panelId
+        : (("agencySlug" in data && data.agencySlug is string)
+          ? data.agencySlug
+          : (("agencyKey" in data && data.agencyKey is string) ? data.agencyKey : null)));
+    }
+
+    function userPanelId(uid) {
+      let data = get(/databases/$(database)/documents/users/$(uid)).data;
+      return ("panelId" in data && data.panelId is string)
+        ? data.panelId
+        : (("agencySlug" in data && data.agencySlug is string)
+          ? data.agencySlug
+          : (("agencyKey" in data && data.agencyKey is string)
+            ? data.agencyKey
+            : null));
+    }
+
     // Write-side panel binding. Accepts the SAME candidates as the read side
     // (canReadAgencyByKey): mobile clients resolve their panel id from
     // agencySlug OR agencyKey on the users doc, so a doc that carries only
@@ -143,38 +229,54 @@ service cloud.firestore {
     function canWriteRescuePanel(agencyId) {
       return hasRescueClaim()
         && hasRescueProfileRole()
-        && (
-          (currentUserAgencySlug() is string && currentUserAgencySlug() == agencyId)
-          || (currentUserAgencyKey() is string && currentUserAgencyKey() == agencyId)
-        );
+        // panelId is the canonical binding. currentUserPanelId() falls back to
+        // legacy agency aliases only when panelId is absent, so a stale alias
+        // cannot grant writes to a second panel.
+        && currentUserPanelId() is string
+        && currentUserPanelId() == agencyId;
     }
 
     function hasPanelReadAccess() {
-      return hasDashboardAccess() || hasRescueProfileRole();
+      return hasDashboardAccess() || (hasRescueProfileRole()
+        && (!isFieldTeamRole(userDoc().role) || !hasTeamLewisMembership(userDoc())));
     }
 
     function isAgencyPanelCollection(collectionId) {
-      return collectionId in ["agencyPanels", "afadpanel"];
+      return isDemoUser()
+        ? collectionId == "agencyPanels"
+        : collectionId in ["agencyPanels", "afadpanel"];
     }
 
     function panelDocData(panelCollection, panelId) {
       return get(/databases/$(database)/documents/$(panelCollection)/$(panelId)).data;
     }
 
-    function currentUserPanelDocData() {
-      return get(/databases/$(database)/documents/agencyPanels/$(currentUserAgencySlug())).data;
+    function isDemoPanel(panelCollection, panelId) {
+      return isDemoUser()
+        && panelCollection == "agencyPanels"
+        && panelId == "cc-demo-sandbox-8blrceosztwbvwb3la1tnbsn7aj3"
+        && exists(/databases/$(database)/documents/agencyPanels/$(panelId))
+        && panelDocData(panelCollection, panelId).demoMode == true;
+    }
+
+    function currentUserPanelDocData(membershipPanelId) {
+      return get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data;
     }
 
     function canReadAgencyByKey(panelId) {
       return isSignedIn()
-        && (
-          (userDoc().agencyKey is string && panelId == userDoc().agencyKey)
-          || (userDoc().agencySlug is string && panelId == userDoc().agencySlug)
-        );
+        && (isDemoUser()
+          ? isDemoPanel("agencyPanels", panelId)
+          : currentUserPanelId() is string
+            && panelId == currentUserPanelId());
     }
 
     function canReadAgencyByName(data) {
       return isSignedIn()
+        // Organization names are a last-resort legacy membership fallback.
+        // Once any canonical panelId/agencySlug/agencyKey binding exists,
+        // only that binding (plus its trusted hierarchy) may authorize data.
+        && currentUserPanelId() == null
         && data is map
         && data.agency is string
         && (
@@ -203,39 +305,61 @@ service cloud.firestore {
         );
     }
 
-    function canReadAgencyByHierarchy(panelId, data) {
+    // Operational child documents copy the panel's display agency. A newly
+    // provisioned panelId-only responder may not have a legacy agency-name
+    // field, so compare against the trusted parent panel. When canonical
+    // panelId exists this also prevents a stale agency alias from relabeling
+    // responder/signal data; legacy accounts retain the old exact-name path.
+    function writeAgencyMatchesPanel(panelCollection, panelId, value) {
       return isSignedIn()
+        && value is string
+        && (
+          (
+            ("panelId" in userDoc())
+            && userDoc().panelId is string
+            && userDoc().panelId == panelId
+            && exists(/databases/$(database)/documents/$(panelCollection)/$(panelId))
+            && panelDocData(panelCollection, panelId).agency is string
+            && value == panelDocData(panelCollection, panelId).agency
+          )
+          || (
+            !("panelId" in userDoc())
+            && writeAgencyMatchesUser(value)
+          )
+        );
+    }
+
+    function canReadAgencyByHierarchy(panelId, data) {
+      let membershipPanelId = currentUserPanelId();
+      return !isDemoUser()
+        && isSignedIn()
         && data is map
         && (
           (
             ("parentPanelId" in data)
             && data.parentPanelId is string
-            && (
-              (currentUserAgencySlug() is string && data.parentPanelId == currentUserAgencySlug())
-              || (currentUserAgencyKey() is string && data.parentPanelId == currentUserAgencyKey())
-            )
+            && membershipPanelId is string
+            && data.parentPanelId == membershipPanelId
           )
           || (
             ("ancestorPanelIds" in data)
             && data.ancestorPanelIds is list
-            && (
-              (currentUserAgencySlug() is string && currentUserAgencySlug() in data.ancestorPanelIds)
-              || (currentUserAgencyKey() is string && currentUserAgencyKey() in data.ancestorPanelIds)
-            )
+            && membershipPanelId is string
+            && membershipPanelId in data.ancestorPanelIds
           )
           || (
-            currentUserAgencySlug() is string
-            && exists(/databases/$(database)/documents/agencyPanels/$(currentUserAgencySlug()))
-            && ("ancestorPanelIds" in currentUserPanelDocData())
-            && currentUserPanelDocData().ancestorPanelIds is list
-            && panelId in currentUserPanelDocData().ancestorPanelIds
+            membershipPanelId is string
+            && exists(/databases/$(database)/documents/agencyPanels/$(membershipPanelId))
+            && ("ancestorPanelIds" in currentUserPanelDocData(membershipPanelId))
+            && currentUserPanelDocData(membershipPanelId).ancestorPanelIds is list
+            && panelId in currentUserPanelDocData(membershipPanelId).ancestorPanelIds
           )
           || (
-            currentUserAgencySlug() is string
-            && exists(/databases/$(database)/documents/agencyPanels/$(currentUserAgencySlug()))
-            && ("parentPanelId" in currentUserPanelDocData())
-            && currentUserPanelDocData().parentPanelId is string
-            && currentUserPanelDocData().parentPanelId == panelId
+            membershipPanelId is string
+            && exists(/databases/$(database)/documents/agencyPanels/$(membershipPanelId))
+            && ("parentPanelId" in currentUserPanelDocData(membershipPanelId))
+            && currentUserPanelDocData(membershipPanelId).parentPanelId is string
+            && currentUserPanelDocData(membershipPanelId).parentPanelId == panelId
           )
         );
     }
@@ -252,22 +376,26 @@ service cloud.firestore {
 
     function canReadAgencyPanel(panelId, data) {
       return hasPanelReadAccess()
-        && (
+        && (isDemoUser()
+          ? isDemoPanel("agencyPanels", panelId)
+          : (
           isPlatformAdminUser()
           || canReadAgencyByKey(panelId)
           || canReadAgencyByName(data)
           || canReadAgencyByHierarchy(panelId, data)
-        );
+        ));
     }
 
     function canReadAgencyPanelFromParent(panelCollection, panelId) {
       return hasPanelReadAccess()
-        && (
+        && (isDemoUser()
+          ? isDemoPanel(panelCollection, panelId)
+          : (
           isPlatformAdminUser()
           || canReadAgencyByKey(panelId)
           || canReadAgencyByName(panelDocData(panelCollection, panelId))
           || canReadAgencyByHierarchy(panelId, panelDocData(panelCollection, panelId))
-        );
+        ));
     }
 
     // Membership gate for the zero-knowledge agenda KEY layer. Deliberately NARROWER than the agenda
@@ -276,7 +404,8 @@ service cloud.firestore {
     // hasPanelReadAccess() so revoking dashboard access also revokes key-layer access. Excludes the
     // legacy afadpanel alias — the ZK layer lives only under agencyPanels.
     function isAgendaKeyMember(panelCollection, panelId) {
-      return panelCollection == "agencyPanels"
+      return !isDemoUser()
+        && panelCollection == "agencyPanels"
         && hasPanelReadAccess()
         && canReadAgencyByKey(panelId);
     }
@@ -286,6 +415,85 @@ service cloud.firestore {
         && (
           isPlatformAdminUser()
           || canManageAgencyByTrustedBinding(panelId)
+        );
+    }
+
+    // The canonical organization profile and its deliberately small panel-root
+    // compatibility projection are server-owned. Browser clients may update
+    // unrelated operational panel fields, but cannot forge profile data that
+    // other browser surfaces consume after adminProfile itself is sealed.
+    function organizationProfileProjectionUnchanged() {
+      let protectedFields = [
+        "authorityName",
+        "displayName",
+        "shortName",
+        "jurisdictionName",
+        "scopeLabel",
+        "regionCode",
+        "headquarters",
+        "organizationTemplate",
+        "organizationId",
+        "legalName",
+        "organizationStatus",
+        "authorityVerificationStatus",
+        "administrativeLevel",
+        "parentOrganizationId",
+        "serviceDomains",
+        "primaryJurisdictionCode",
+        "participatesIn112",
+        "officialWebsite",
+        "organizationProfileVersion",
+        "resourceMutualAidProfile"
+      ];
+      return (
+          resource == null
+          && !request.resource.data.keys().hasAny(protectedFields)
+        ) || (
+          resource != null
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedFields)
+        );
+    }
+
+    // Responder profile clients may update their own directory/contact/location fields, but duty,
+    // return, qualification, fitness and aggregate readiness are command-side projections. They
+    // drive resource-map deployability and must only be written by trusted API/Admin SDK paths.
+    function responderOperationalProjectionUnchanged() {
+      let protectedFields = [
+        "qualificationDeploymentHoldCredentialIds",
+        "resourcePersonnelCredentialReadiness",
+        "resourcePersonnelCredentialReadinessNextEvaluationAt",
+        "resourcePersonnelCredentialReadinessIndexVersion",
+        "resourcePersonnelCredentialReadinessLastErrorCode",
+        "resourcePersonnelCredentialReadinessFailureCount",
+        "resourcePersonnelFitnessProjectionVersion",
+        "resourcePersonnelFitnessEvidenceVersion",
+        "resourcePersonnelFitnessDeploymentBlocked",
+        "resourcePersonnelFitnessRestrictionFrom",
+        "resourcePersonnelFitnessRestrictionUntil",
+        "resourcePersonnelFitnessProjectionUpdatedAt",
+        "resourcePersonnelSafetyCoverageVersion",
+        "resourcePersonnelSafetyActiveDutyId",
+        "resourcePersonnelSafetyActiveDutySource",
+        "resourcePersonnelSafetyActiveDutySourceId",
+        "resourcePersonnelSafetyActiveDutyEndAt",
+        "resourcePersonnelSafetyNextTransitionAt",
+        "resourcePersonnelReturnState",
+        "resourcePersonnelReturnReleasedAt",
+        "resourcePersonnelReturnEtaAt",
+        "resourcePersonnelReturnArrivedAt",
+        "resourcePersonnelReturnDestinationFacilityId",
+        "resourcePersonnelReturnDestinationFacilityName",
+        "resourcePersonnelReturnOutProcessingStatus",
+        "resourcePersonnelReturnOutProcessingDueAt",
+        "resourcePersonnelReturnNextTransitionAt",
+        "resourcePersonnelRestEligibleAt"
+      ];
+      return (
+          resource == null
+          && !request.resource.data.keys().hasAny(protectedFields)
+        ) || (
+          resource != null
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedFields)
         );
     }
 
@@ -371,6 +579,8 @@ service cloud.firestore {
         && !("institution" in data)
         && !("organization" in data)
         && !("panelId" in data)
+        && !("defaultDashboardPanelId" in data)
+        && !("defaultPanelId" in data)
         && !("platformAdmin" in data)
         && !("globalDashboardAccess" in data)
         && !("superAdmin" in data)
@@ -378,7 +588,16 @@ service cloud.firestore {
         && !("workflowRoleUpdatedAt" in data)
         && !("workflowRoleUpdatedBy" in data)
         && !("orgRole" in data)
-        && !("photoURL" in data);
+        && !("panelMembership" in data)
+        && !("permissions" in data)
+        && !("rolePermissions" in data)
+        && !("dashboardPermissions" in data)
+        && !("licenseManagement" in data)
+        && !("canManageLicense" in data)
+        && !("photoURL" in data)
+        && !("phoneVerifiedAt" in data)
+        && !("phoneVerifiedE164" in data)
+        && !("username" in data);
     }
 
     // A user can self-upload a profile photo only when they have been granted
@@ -423,6 +642,14 @@ service cloud.firestore {
         );
     }
 
+    function isClearingOwnAvatar() {
+      return "photoURL" in request.resource.data
+        && (
+          request.resource.data.photoURL == null
+          || request.resource.data.photoURL == ""
+        );
+    }
+
     function validUserUpdate(userId) {
       return unchangedField("id")
         && unchangedField("role")
@@ -435,6 +662,8 @@ service cloud.firestore {
         && unchangedField("institution")
         && unchangedField("organization")
         && unchangedField("panelId")
+        && unchangedField("defaultDashboardPanelId")
+        && unchangedField("defaultPanelId")
         && unchangedField("platformAdmin")
         && unchangedField("globalDashboardAccess")
         && unchangedField("superAdmin")
@@ -442,6 +671,24 @@ service cloud.firestore {
         && unchangedField("workflowRoleUpdatedAt")
         && unchangedField("workflowRoleUpdatedBy")
         && unchangedField("orgRole")
+        && unchangedField("panelMembership")
+        && unchangedField("permissions")
+        && unchangedField("rolePermissions")
+        && unchangedField("dashboardPermissions")
+        && unchangedField("licenseManagement")
+        && unchangedField("canManageLicense")
+        && unchangedField("username")
+        && (
+          (
+            unchangedField("phoneVerifiedAt")
+            && unchangedField("phoneVerifiedE164")
+          )
+          || (
+            request.resource.data.get("phoneNumber", null) != resource.data.get("phoneNumber", null)
+            && request.resource.data.get("phoneVerifiedAt", null) == null
+            && request.resource.data.get("phoneVerifiedE164", null) == null
+          )
+        )
         && (
           unchangedField("verified")
           || (
@@ -452,7 +699,10 @@ service cloud.firestore {
         )
         && (
           unchangedField("photoURL")
-          || (canSelfUploadAvatar() && validPhotoURLForUser(userId))
+          || (
+            validPhotoURLForUser(userId)
+            && (isClearingOwnAvatar() || canSelfUploadAvatar())
+          )
         );
     }
 
@@ -484,34 +734,145 @@ service cloud.firestore {
     }
 
     match /dashboard/{document=**} {
-      allow read, write: if hasDashboardAccess();
+      // Retired shared namespace. Operational access uses tenant-scoped agencyPanels
+      // and server APIs; no client role may bypass those boundaries here.
+      allow read, write: if false;
     }
 
     match /users/{userId} {
-      allow read: if isSignedIn() && request.auth.uid == userId;
-      allow create: if isSignedIn() && request.auth.uid == userId && validUserCreate(userId);
-      allow update: if isSignedIn() && request.auth.uid == userId && validUserUpdate(userId);
-      allow delete: if false;
+      // The demo login is verified by the server, which returns the fixed
+      // projected profile. Never expose its stored source document to the
+      // browser SDK, even for a self-read.
+      allow read: if !isDemoUser() && isSignedIn() && request.auth.uid == userId;
+      allow create: if !isDemoUser() && (isSignedIn() && request.auth.uid == userId && validUserCreate(userId));
+      allow update: if !isDemoUser() && (isSignedIn() && request.auth.uid == userId && validUserUpdate(userId));
+      allow delete: if !isDemoUser() && (false);
+    }
+
+    // Username reservations are managed exclusively by the claimUsername
+    // Cloud Function (Admin SDK) to prevent client-side username takeover.
+    match /usernames/{usernameId} {
+      allow read, write: if false;
     }
 
     match /rescueKeys/{document} {
+      allow read, write: if false;
+    }
+
+    // WebAuthn challenges and public-key credentials are accessed only by the
+    // server-side passkey routes through the Admin SDK. Exposing either to the
+    // browser would enable challenge theft or account/credential enumeration.
+    match /authPasskeyChallenges/{document} {
+      allow read, write: if false;
+    }
+
+    // PAKE login state is encrypted by the server and consumed once. Browser
+    // clients must never read, create, or replay these challenge documents.
+    match /authOpaqueChallenges/{document} {
       allow read: if false;
       allow write: if false;
+    }
+
+    match /authOpaqueRateLimits/{document} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    match /authOpaqueRegistrations/{document} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    match /authOpaqueEnrollmentChallenges/{document} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    match /authOpaquePasswordRotations/{document} {
+      allow read, write: if false;
+    }
+
+    // Independent root preparations and their grants/custody are server-only.
+    match /authOpaqueRootRotationAuthorizations/{document} { allow read, write: if false; }
+    match /authOpaqueRootPreparationChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootRotationChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootRecoveryChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootCancellationChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueGenerationArchiveRecoveryChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueGenerationArchiveReadbackChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueGenerationArchivePublicationChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootSourceRecoveryChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootFileConsentChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootDirectConsentChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootCohortConsentChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootCohortSessionChallenges/{document} { allow read, write: if false; }
+    match /authOpaqueRootCohortDirectChallenges/{document} { allow read, write: if false; }
+    match /vaultRootFileLeases/{document} { allow read, write: if false; }
+    match /vaultRootRotations/{document=**} { allow read, write: if false; }
+    match /vaultRootRotationCustodyChallenges/{document} { allow read, write: if false; }
+
+    match /authOpaqueRotationAuthorizations/{document} {
+        allow read, write: if false;
+    }
+
+    // Independent offline recovery stores public verification metadata and
+    // one-use state exclusively through the trusted server.
+    // Admin SDK only: policy assignments/history require two live administrators.
+    match /vaultOfflineRecoveryPolicies/{document=**} {
+      allow read, write: if false;
+    }
+    match /vaultOfflineRecoveryEnrollments/{document} {
+      allow read, write: if false;
+    }
+    match /vaultOfflineRecoveryChallenges/{document} {
+      allow read, write: if false;
+    }
+
+    match /vaultRecoveryChallenges/{document} {
+      allow read, write: if false;
+    }
+    match /vaultRecoveryPolicyProposals/{document} {
+      allow read, write: if false;
+    }
+    match /vaultRecoveryPolicyHistory/{document=**} {
+      allow read, write: if false;
+    }
+    match /vaultRecoveryMigrations/{document} {
+      allow read, write: if false;
+    }
+    match /vaultRecoveryPackageHistory/{document=**} {
+      allow read, write: if false;
+    }
+    match /vaultRecoveryRequests/{document} {
+      allow read, write: if false;
+    }
+
+    match /passkeyCredentials/{document} {
+      allow read, write: if false;
+    }
+
+    // Transaction-bound WebAuthn challenges and their authorization evidence
+    // contain credential and interop-control-plane metadata. Only the trusted
+    // server verifies, records, and forwards these operations.
+    match /interopCertificateUpdateChallenges/{document} {
+      allow read, write: if false;
+    }
+
+    match /interopCertificateUpdateAuthorizations/{document} {
+      allow read, write: if false;
     }
 
     // Shared authority-mesh group key. Only ever read/written by the
     // issueAuthorityMeshKey Cloud Function (Admin SDK); clients never read it.
     match /authorityMeshKeys/{document} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
 
     // Per-agency shared messaging key. Only ever read/written by the
     // issueAgencyMessagingKey Cloud Function (Admin SDK), which membership-gates it;
     // clients never read the key directly, only the ciphertext it protects.
     match /agencyMessagingKeys/{document} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
 
     // Cross-panel (hierarchy) messaging: lets a member of one panel talk to a related panel
@@ -519,39 +880,124 @@ service cloud.firestore {
     // AES key lives in the server-only hierarchyChannelKeys collection, issued by
     // /api/messaging/hierarchy only after that route verifies the two panels are actually related
     // (parent / child / sibling). Clients only ever hold ciphertext, same guarantee as secureMessages.
+    // `active` is additive for Android/iOS compatibility: legacy channel documents without the field
+    // stay readable until the server-side policy reconciler stamps them, while an explicit false is a
+    // hard revocation consumed by every hierarchy-backed Messages/call/MLS predicate.
+    function isHierarchyChannelActive(channelId) {
+      return exists(/databases/$(database)/documents/hierarchyChannels/$(channelId))
+        && (
+          !("active" in get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data)
+          || get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.active == true
+        );
+    }
+
     function isHierarchyChannelMember(channelId) {
-      return isSignedIn()
+      return !isDemoUser()
+        && isSignedIn()
         && hasPanelReadAccess()
-        && currentUserAgencySlug() is string
-        && exists(/databases/$(database)/documents/hierarchyChannels/$(channelId))
+        && currentUserPanelId() is string
+        && isHierarchyChannelActive(channelId)
         && get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.panelIds is list
-        && currentUserAgencySlug() in get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.panelIds;
+        && currentUserPanelId() in get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.panelIds;
+    }
+
+    function hierarchyCallParticipant(uid, channelId) {
+      return uid is string
+        && uid.size() > 0
+        && uid.size() <= 128
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && isHierarchyChannelActive(channelId)
+        && get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.panelIds is list
+        && userPanelId(uid) is string
+        && userPanelId(uid)
+          in get(/databases/$(database)/documents/hierarchyChannels/$(channelId)).data.panelIds;
+    }
+
+    function agencyCallParticipant(uid, panelId) {
+      return uid is string
+        && uid.size() > 0
+        && uid.size() <= 128
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && userPanelId(uid) is string
+        && userPanelId(uid) == panelId;
+    }
+
+    // Canonical cross-platform AuthorityChat ring contract. Media keys are negotiated through MLS;
+    // this metadata lane can only select that secure v2 path and cannot carry SDP/ICE payloads.
+    function validAuthoritySfuCallSignal(data, expectedScopeType, expectedChannelId) {
+      return data.signalVersion == 2
+        && data.scopeType == expectedScopeType
+        && data.channelId == expectedChannelId
+        && data.from is string
+        && data.from.size() > 0
+        && data.from.size() <= 128
+        && data.to is string
+        && data.to.size() > 0
+        && data.to.size() <= 128
+        && data.from != data.to
+        && data.callId is string
+        && data.callId.matches("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89AaBb][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$")
+        && data.type in ["offer", "answer", "reject", "busy", "end", "cancel"]
+        && data.createdAt == request.time
+        && data.expireAt is timestamp
+        && data.expireAt > request.time
+        && data.expireAt <= request.time + duration.value(25, "h")
+        && (
+          (
+            data.type == "offer"
+            && data.keys().hasOnly([
+              "signalVersion", "scopeType", "channelId", "from", "to", "callId", "type",
+              "roomId", "video", "sfuVersion", "createdAt", "expireAt"
+            ])
+            && data.keys().hasAll(["roomId", "video", "sfuVersion"])
+            && data.roomId is string
+            && data.roomId.matches("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89AaBb][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$")
+            && data.video is bool
+            && data.sfuVersion == 2
+          )
+          || (
+            data.type == "answer"
+            && data.keys().hasOnly([
+              "signalVersion", "scopeType", "channelId", "from", "to", "callId", "type",
+              "sfuVersion", "createdAt", "expireAt"
+            ])
+            && data.keys().hasAll(["sfuVersion"])
+            && data.sfuVersion == 2
+          )
+          || (
+            data.type in ["reject", "busy", "end", "cancel"]
+            && data.keys().hasOnly([
+              "signalVersion", "scopeType", "channelId", "from", "to", "callId", "type",
+              "createdAt", "expireAt"
+            ])
+          )
+        );
     }
 
     match /hierarchyChannelKeys/{channelId} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
 
     // Cross-panel messaging permission policy (global + per-panel). Read + enforced only server-side by
     // the Admin SDK in /api/messaging/hierarchy; edited only through the /api/(admin|super-admin)/
     // messaging-policy routes (which authorize the caller). Never touched directly by clients.
     match /messagingPolicies/{document} {
-      allow read: if false;
-      allow write: if false;
+      allow read, write: if false;
     }
 
     match /hierarchyChannels/{channelId} {
       // Members of either linked panel can see the channel registry doc (panelIds + relationship).
       // The doc is only ever created by the server (Admin SDK) after the relationship check.
       allow read: if isSignedIn()
-        && currentUserAgencySlug() is string
+        && hasPanelReadAccess()
+        && isHierarchyChannelActive(channelId)
+        && currentUserPanelId() is string
         && ("panelIds" in resource.data)
         && resource.data.panelIds is list
-        && currentUserAgencySlug() in resource.data.panelIds;
-      allow write: if false;
+        && currentUserPanelId() in resource.data.panelIds;
+      allow write: if !isDemoUser() && (false);
 
-      // Immutable ciphertext log, readable and postable by members of either linked panel.
+      // Immutable ciphertext log, readable and postable only by the two message participants.
       // Cross-panel messages are 1:1 on every client, so channel membership alone is not a reason
       // to read someone else's conversation: scoped to the two participants, same shape as
       // /directMessages (see the long note there for why `list` needs array-contains rather than
@@ -560,54 +1006,11 @@ service cloud.firestore {
       // Backfilled by scripts/migrate_direct_messages.mjs — every stored message carries
       // `participants` before this rule ships, otherwise the scoped query returns nothing and the
       // history looks deleted.
-      // STAGED ROLLOUT — read is still channel-wide on purpose. Phones in the field run the old
-      // unscoped query (`orderBy createdAt` over the whole channel); Firestore rejects a list
-      // query the rule cannot prove safe, so tightening this before those builds ship would break
-      // cross-panel messaging on every un-updated device mid-pilot.
-      //
-      // Everything else is already in place: web and Android both write `participants` and query
-      // with array-contains, the composite index is deployed, and all stored messages are
-      // backfilled (scripts/migrate_direct_messages.mjs). When the Android release has landed,
-      // scope `read` the same way /directMessages does and add the participants checks to
-      // `create` — nothing else needs to change.
       match /secureMessages/{messageId} {
-        allow read: if isHierarchyChannelMember(channelId);
-        // The UNION of what all three clients write here, which is why it can ship without breaking
-        // phones: web adds participants, lpMeta/lpNonce and replyToId; Android and iOS add
-        // clientUuid (their Bluetooth backfill's idempotency token). The one non-literal write on
-        // each mobile client — Android's `doc.putAll(attachmentFields)` and iOS's
-        // `doc.merge(attachmentFields)` — resolves to a two-key literal, attMeta + attMetaNonce, and
-        // nothing else; for Android that was confirmed in the shipped 1.1.8/59 bytecode rather than
-        // the working tree, which is known to be ahead of what field devices run.
-        //
-        // Everything else a message carries rides INSIDE the encrypted blobs: filenames, sizes,
-        // voice-note durations, shared locations and call logs are all in `ciphertext` or `attMeta`,
-        // never as document fields. So this list cannot be grown by anything a user does — only by
-        // a client release, which is when it must be revisited.
-        //
-        // No size cap alongside it, deliberately. `ciphertext` is unbounded on every client and a
-        // ~765 KB message would fit Firestore's own 1 MiB ceiling, but a cap is the one constraint
-        // here a legitimate user could trip — by pasting a long report — and it would fail the way
-        // everything else on this path failed today: silently, because Android wraps the send in
-        // runCatching{} and iOS in try?. Insider storage abuse is not worth that trade.
-        allow create: if isHierarchyChannelMember(channelId)
-          && request.resource.data.keys().hasOnly([
-            "senderUid", "senderName", "recipientUid", "recipientName", "participants",
-            "keyId", "nonce", "ciphertext", "createdAt",
-            "attMeta", "attMetaNonce", "lpMeta", "lpNonce", "replyToId", "clientUuid",
-            // See the note on the directMessages allowlist above.
-            "senderDeviceId", "envelopes",
-          ])
-          && (!("envelopes" in request.resource.data) || request.resource.data.envelopes is map)
-          && request.resource.data.senderUid == request.auth.uid
-          // Same reason as directMessages: an unconstrained createdAt lets 200 future-dated writes
-          // evict a channel's whole visible history from an append-only log. Verified safe for every
-          // client — web `serverTimestamp()` (secure-channel.ts:185), Android
-          // `FieldValue.serverTimestamp()` (HierarchyMessaging.kt:411), iOS the same
-          // (HierarchyMessagingClient.swift:269) — so the server substitutes request.time in all
-          // three before the rule runs.
-          && request.resource.data.createdAt == request.time;
-        allow update, delete: if false;
+        // Shared-key v1 history is not E2EE because the service minted its decryption key. It is
+        // retained only for an explicit operator migration/retention decision; no client can read,
+        // append, mutate or delete it after the MLS-v2 cutover.
+        allow read, write: if false;
       }
 
       // Read-receipt cursors (metadata only). A member may write only their own cursor
@@ -619,8 +1022,11 @@ service cloud.firestore {
         allow read: if isHierarchyChannelMember(channelId)
           && (receiptId.split("__")[0] == request.auth.uid
             || receiptId.split("__")[1] == request.auth.uid);
-        allow write: if isHierarchyChannelMember(channelId)
-          && request.resource.data.viewerUid == request.auth.uid;
+        allow create: if !isDemoUser() && (isHierarchyChannelMember(channelId)
+          && validMessageReceipt(receiptId));
+        allow update: if !isDemoUser() && (isHierarchyChannelMember(channelId)
+          && validMessageReceipt(receiptId)
+          && messageReceiptMovesForward());
       }
 
       // Typing indicators (metadata only). A member writes only their own doc (id == uid).
@@ -638,89 +1044,462 @@ service cloud.firestore {
           && (typingUid == request.auth.uid
             || resource == null
             || resource.data.to == request.auth.uid);
-        allow write: if isHierarchyChannelMember(channelId)
-          && request.resource.data.uid == request.auth.uid;
+        allow write: if !isDemoUser() && (isHierarchyChannelMember(channelId)
+          && request.resource.data.uid == request.auth.uid);
       }
 
-      // WebRTC call signals (SDP/ICE metadata). Members read; a member creates only their own
-      // (from == uid) and may delete their own. Never edited.
+      // Authority call signaling is SFU-v2 only. Legacy SDP/ICE shapes are rejected at write time;
+      // the exact scope/channel binding prevents a document copied from another path being accepted.
       // Every client already listens with `where("to", "==", myUid)`, so scoping the rule to the
       // addressee is provable for list and needs no client change. SDP/ICE is not content, but it
       // reveals who called whom and when.
       match /callSignals/{signalId} {
         allow read: if isHierarchyChannelMember(channelId)
           && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
-        allow create: if isHierarchyChannelMember(channelId)
-          && request.resource.data.from == request.auth.uid;
-        allow delete: if isHierarchyChannelMember(channelId)
-          && resource.data.from == request.auth.uid;
-        allow update: if false;
+        allow create: if !isDemoUser() && (isHierarchyChannelMember(channelId)
+          && request.resource.data.from == request.auth.uid
+          && validAuthoritySfuCallSignal(request.resource.data, "hierarchy", channelId)
+          && hierarchyCallParticipant(request.resource.data.to, channelId));
+        allow delete: if !isDemoUser() && (isHierarchyChannelMember(channelId)
+          && resource.data.from == request.auth.uid);
+        allow update: if !isDemoUser() && (false);
       }
     }
 
-    // Faz 0a — Cloudflare SFU room roster: the dashboard group-call coordination plane (Android's
-    // SfuRoomClient uses the same paths). Metadata only — each member's SFU sessionId + published
-    // track names so peers can pull each other; the sibling mlsMessages subcollection carries opaque
-    // MLS handshake blobs (no plaintext, no keys). Access is scoped to dashboard/panel members — the
-    // same audience as the hierarchyChannels / agencyPanels call features — so anonymous and regular
-    // mobile accounts can neither read a call's roster/handshake nor pollute it. The room meta doc
-    // holds the atomically claimed MLS group creator: a member may claim an UNSET creator but can
-    // never overwrite an existing one (no group-creator hijack).
-    // Per-room isolation between orgs: room ids are fresh UUIDs minted per call and distributed only
-    // to the invited members over channel-scoped signaling, so the roomId itself is the capability.
-    // `list` is therefore DENIED — no client ever queries the sfuRooms collection (web sfu-room.ts and
-    // Android SfuRoomClient both address known roomIds only), and allowing it would let any panel
-    // member enumerate live roomIds and read other orgs' call rosters + handshakes.
+    // Legacy SFU v1 is permanently closed. Every supported client now requires the exact v2
+    // scope/call/participant binding below; leaving this namespace writable would preserve a
+    // downgrade path around that authorization boundary.
     match /sfuRooms/{roomId} {
-      allow get: if hasPanelReadAccess();
-      allow list: if false;
-      allow create: if hasPanelReadAccess()
-        && request.resource.data.mlsCreator == request.auth.uid
-        && request.resource.data.keys().hasOnly(["mlsCreator", "createdAt", "expireAt"]);
-      allow update: if hasPanelReadAccess()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["mlsCreator", "createdAt", "expireAt"])
-        && (
-          (!("mlsCreator" in resource.data) && request.resource.data.mlsCreator == request.auth.uid)
-          || (("mlsCreator" in resource.data) && request.resource.data.mlsCreator == resource.data.mlsCreator)
-        );
-      allow delete: if false;
+      allow read, write: if false;
     }
 
-    // The group call's relay. `hasPanelReadAccess()` is deliberately the whole gate on both this and
-    // mlsMessages below — anyone who learns the roomId can read them. That is less alarming than it
-    // looks, and also not nothing, so both halves are worth stating rather than leaving the next
-    // reader to guess which.
-    //
-    // Not alarming: MLS is designed to run over an UNTRUSTED delivery service. Handshake messages are
-    // broadcast to the room by design (lib/messaging/e2ee-mls.ts: every emitted message goes to
-    // everyone and each worker decides in Rust whether it is relevant), joining a group requires an
-    // existing member to commit an Add, and media frames are encrypted under the group key. So a
-    // reader of this relay does not get the call, and a writer cannot talk their way into the group —
-    // the worst a forged blob achieves is noise the workers reject.
-    //
-    // Not nothing: the participant roster is METADATA this rule does leak — who is on a call, to any
-    // signed-in panel user who learns the roomId. roomIds are per-call UUIDs handed out over
-    // channel-scoped signalling, so learning one already implies some access, but that is
-    // capability-by-obscurity, not authorisation.
-    //
-    // It cannot be closed here. The room document is pinned by its own create rule to
-    // {mlsCreator, createdAt, expireAt} and carries NO channel or panel binding, so a rule has
-    // nothing to match a caller against. Requiring the caller to already be a participant would not
-    // help: anyone who knows the roomId may write their own participant doc, so the gate would still
-    // be roomId knowledge — it would only add an audit trail. Closing it properly means binding the
-    // room to its channel in the document, which changes the shape all three clients write: a
-    // migration, not a rule edit.
     match /sfuRooms/{roomId}/participants/{participantUid} {
-      allow read: if hasPanelReadAccess();
-      allow write: if hasPanelReadAccess() && participantUid == request.auth.uid;
+      allow read, write: if false;
     }
 
-    // Faz 0b-2 — MLS E2EE handshake relay. Opaque, already-serialized MLS blobs (KeyPackage / Welcome /
-    // Commit); no plaintext or keys. A dashboard/panel member reads all and creates only their own
-    // (from==uid). See the note above on why this audience is wider than the call's.
     match /sfuRooms/{roomId}/mlsMessages/{msgId} {
-      allow read: if hasPanelReadAccess();
-      allow create: if hasPanelReadAccess() && request.resource.data.from == request.auth.uid;
+      allow read, write: if false;
+    }
+
+    // Secure v2 lane. A room UUID is routing metadata, never an access capability: the parent record
+    // pins the room to one agency/hierarchy channel and exactly two real members of that scope.
+    function validSfuExpiry(data) {
+      return data.expireAt is timestamp
+        && data.expireAt > request.time
+        && data.expireAt <= request.time + duration.value(13, "h");
+    }
+
+    function sfuUserBelongsToScope(uid, data) {
+      let membershipPanelId = (uid == request.auth.uid) ? currentUserPanelId() : userPanelId(uid);
+      return uid is string
+        && uid.size() > 0
+        && uid.size() <= 128
+        && exists(/databases/$(database)/documents/users/$(uid))
+        && membershipPanelId is string
+        && (
+          (
+            data.scopeType == "agency"
+            && exists(/databases/$(database)/documents/agencyPanels/$(data.channelId))
+            && (
+              membershipPanelId == data.channelId
+              || (
+                exists(/databases/$(database)/documents/agencyPanels/$(membershipPanelId))
+                && (
+                  ("childPanelIds" in get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data
+                    && get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data.childPanelIds is list
+                    && membershipPanelId in get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data.childPanelIds)
+                  || ("ancestorPanelIds" in get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data
+                    && get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data.ancestorPanelIds is list
+                    && membershipPanelId in get(/databases/$(database)/documents/agencyPanels/$(data.channelId)).data.ancestorPanelIds)
+                  || ("childPanelIds" in get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data
+                    && get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.childPanelIds is list
+                    && data.channelId in get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.childPanelIds)
+                  || ("ancestorPanelIds" in get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data
+                    && get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.ancestorPanelIds is list
+                    && data.channelId in get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.ancestorPanelIds)
+                )
+              )
+            )
+          )
+          || (
+            data.scopeType == "hierarchy"
+            && isHierarchyChannelActive(data.channelId)
+            && get(/databases/$(database)/documents/hierarchyChannels/$(data.channelId)).data.panelIds is list
+            && (
+              membershipPanelId in get(/databases/$(database)/documents/hierarchyChannels/$(data.channelId)).data.panelIds
+              || (
+                exists(/databases/$(database)/documents/agencyPanels/$(membershipPanelId))
+                && "parentPanelId" in get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data
+                && get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.parentPanelId is string
+                && get(/databases/$(database)/documents/agencyPanels/$(membershipPanelId)).data.parentPanelId
+                  in get(/databases/$(database)/documents/hierarchyChannels/$(data.channelId)).data.panelIds
+              )
+            )
+          )
+        );
+    }
+
+    function validSfuRoomBinding(data) {
+      return data.version == 2
+        && data.scopeType is string
+        && data.scopeType in ["agency", "hierarchy"]
+        && data.channelId is string
+        && data.channelId.size() > 0
+        && data.channelId.size() <= 256
+        && data.callId is string
+        && data.callId.matches("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89AaBb][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$")
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] != data.participants[1]
+        && sfuUserBelongsToScope(data.participants[0], data)
+        && sfuUserBelongsToScope(data.participants[1], data);
+    }
+
+    function canAccessSfuRoom(data) {
+      return hasPanelReadAccess()
+        && validSfuRoomBinding(data)
+        && request.auth.uid in data.participants;
+    }
+
+    function validSfuTrack(track) {
+      return track is map
+        && track.keys().hasOnly(["trackName", "kind", "source"])
+        && track.keys().hasAll(["trackName", "kind", "source"])
+        && track.trackName is string
+        && track.trackName.size() > 0
+        && track.trackName.size() <= 256
+        && track.kind is string
+        && track.kind in ["audio", "video"]
+        && track.source is string
+        && track.source in ["mic", "camera", "screen"]
+        && (
+          (track.source == "mic" && track.kind == "audio")
+          || (track.source in ["camera", "screen"] && track.kind == "video")
+        );
+    }
+
+    function validSfuTracks(tracks) {
+      return tracks is list
+        && tracks.size() > 0
+        && tracks.size() <= 3
+        && validSfuTrack(tracks[0])
+        && (tracks.size() < 2 || validSfuTrack(tracks[1]))
+        && (tracks.size() < 3 || validSfuTrack(tracks[2]));
+    }
+
+    function validSfuParticipant(participantUid, data) {
+      return data.keys().hasOnly([
+          "uid", "name", "photoUrl", "cameraOn", "muted", "sessionId", "tracks",
+          "updatedAt", "expireAt"
+        ])
+        && data.keys().hasAll([
+          "uid", "name", "photoUrl", "cameraOn", "muted", "sessionId", "tracks",
+          "updatedAt", "expireAt"
+        ])
+        && data.uid == participantUid
+        && data.uid == request.auth.uid
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 200
+        && (data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && data.cameraOn is bool
+        && data.muted is bool
+        && data.sessionId is string
+        && data.sessionId.size() > 0
+        && data.sessionId.size() <= 256
+        && validSfuTracks(data.tracks)
+        && data.updatedAt == request.time
+        && validSfuExpiry(data);
+    }
+
+    match /sfuRoomsV2/{roomId} {
+      allow get: if canAccessSfuRoom(resource.data);
+      allow list: if false;
+      allow create: if !isDemoUser() && (hasPanelReadAccess()
+        && request.resource.data.keys().hasOnly([
+          "version", "scopeType", "channelId", "callId", "participants", "mlsCreator", "createdAt", "expireAt"
+        ])
+        && request.resource.data.keys().hasAll([
+          "version", "scopeType", "channelId", "callId", "participants", "mlsCreator", "createdAt", "expireAt"
+        ])
+        && validSfuRoomBinding(request.resource.data)
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.mlsCreator == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && validSfuExpiry(request.resource.data));
+      allow update, delete: if !isDemoUser() && (false);
+    }
+
+    match /sfuRoomsV2/{roomId}/participants/{participantUid} {
+      allow read: if canAccessSfuRoom(
+        get(/databases/$(database)/documents/sfuRoomsV2/$(roomId)).data
+      );
+      allow create, update: if !isDemoUser() && (canAccessSfuRoom(
+          get(/databases/$(database)/documents/sfuRoomsV2/$(roomId)).data
+        )
+        && validSfuParticipant(participantUid, request.resource.data));
+      allow delete: if !isDemoUser() && (canAccessSfuRoom(
+          get(/databases/$(database)/documents/sfuRoomsV2/$(roomId)).data
+        )
+        && participantUid == request.auth.uid);
+    }
+
+    // MLS handshake blobs are opaque to Firestore, but still schema- and size-bounded to prevent a
+    // participant from turning the relay into an arbitrary/unbounded document store.
+    match /sfuRoomsV2/{roomId}/mlsMessages/{msgId} {
+      allow read: if canAccessSfuRoom(
+        get(/databases/$(database)/documents/sfuRoomsV2/$(roomId)).data
+      );
+      allow create: if !isDemoUser() && (canAccessSfuRoom(
+          get(/databases/$(database)/documents/sfuRoomsV2/$(roomId)).data
+        )
+        && request.resource.data.keys().hasOnly(["from", "payload", "createdAt", "expireAt"])
+        && request.resource.data.keys().hasAll(["from", "payload", "createdAt", "expireAt"])
+        && request.resource.data.from == request.auth.uid
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() > 0
+        && request.resource.data.payload.size() <= 65536
+        && request.resource.data.createdAt == request.time
+        && validSfuExpiry(request.resource.data));
+      allow update, delete: if !isDemoUser() && (false);
+    }
+
+    // Cloudflare session ownership is written and read only by the authenticated server proxy.
+    // Keeping this explicit prevents a future broad client rule from exposing reusable SFU ids.
+    match /sfuSessionBindings/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // Durable AuthorityChat MLS v2. The parent binds one immutable conversation to an agency or
+    // hierarchy scope and an explicit account set. Device credentials, handshake sequencing and
+    // application ciphertext live below it; no shared AES key is ever issued by the service.
+    function validAuthorityMlsBinding(data) {
+      return data.version == 2
+        && data.scopeType in ["agency", "hierarchy"]
+        && data.channelId is string
+        && data.channelId.size() > 0
+        && data.channelId.size() <= 256
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] != data.participants[1]
+        && sfuUserBelongsToScope(data.participants[0], data)
+        && sfuUserBelongsToScope(data.participants[1], data)
+        && data.createdBy is string
+        && data.createdBy in data.participants
+        && data.creatorCredential is string
+        && data.creatorCredential.size() > 0
+        && data.creatorCredential.size() <= 512
+        && data.nextControlSequence is int
+        && data.nextControlSequence >= 0
+        && data.lastControlId is string
+        && data.lastControlId.size() <= 128
+        && data.nextApplicationSequence is int
+        && data.nextApplicationSequence >= 0
+        && data.lastMessageId is string
+        && data.lastMessageId.size() <= 128;
+    }
+
+    function canAccessAuthorityMls(data) {
+      return !isDemoUser()
+        && hasPanelReadAccess()
+        && data.version == 2
+        && data.scopeType in ["agency", "hierarchy"]
+        && request.auth.uid in data.participants;
+    }
+
+    match /authorityMlsV2/{conversationId} {
+      // `ensureAuthorityMlsConversation` performs an existence check before its create. A missing
+      // document has no binding to authorize against yet, so permit only the canonical, empty lookup
+      // to an authenticated panel user. Existing conversations still require exact participant and
+      // agency/hierarchy membership below, preventing conversation-existence probing across scopes.
+      allow get: if (
+          resource == null
+          && hasPanelReadAccess()
+          && conversationId.matches("^am2_[A-Za-z0-9_-]{43}$")
+        ) || canAccessAuthorityMls(resource.data);
+      allow list: if false;
+      allow create: if !isDemoUser() && (hasPanelReadAccess()
+        && conversationId.matches("^am2_[A-Za-z0-9_-]{43}$")
+        && request.resource.data.keys().hasOnly([
+          "version", "scopeType", "channelId", "participants", "createdBy", "creatorCredential", "createdAt",
+          "nextControlSequence", "lastControlId", "nextApplicationSequence", "lastMessageId"
+        ])
+        && validAuthorityMlsBinding(request.resource.data)
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.nextControlSequence == 0
+        && request.resource.data.lastControlId == ""
+        && request.resource.data.nextApplicationSequence == 0
+        && request.resource.data.lastMessageId == "");
+      // The only mutable fields form the atomic, gap-free control and application sequences.
+      allow update: if !isDemoUser() && (canAccessAuthorityMls(resource.data)
+        && (
+          (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(["nextControlSequence", "lastControlId"])
+            && request.resource.data.nextControlSequence == resource.data.nextControlSequence + 1
+            && request.resource.data.lastControlId is string
+            && request.resource.data.lastControlId.size() > 0
+            && request.resource.data.lastControlId.size() <= 128
+            && existsAfter(
+              /databases/$(database)/documents/authorityMlsV2/$(conversationId)/control/$(request.resource.data.lastControlId)
+            )
+          )
+          ||
+          (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(["nextApplicationSequence", "lastMessageId"])
+            && request.resource.data.nextApplicationSequence == resource.data.nextApplicationSequence + 1
+            && request.resource.data.lastMessageId is string
+            && request.resource.data.lastMessageId.size() > 0
+            && request.resource.data.lastMessageId.size() <= 128
+            && existsAfter(
+              /databases/$(database)/documents/authorityMlsV2/$(conversationId)/messages/$(request.resource.data.lastMessageId)
+            )
+          )
+        ));
+      allow delete: if !isDemoUser() && (false);
+    }
+
+    function authorityMlsParent(conversationId) {
+      return get(/databases/$(database)/documents/authorityMlsV2/$(conversationId)).data;
+    }
+
+    function canAccessAuthorityMlsChild(conversationId) {
+      return exists(/databases/$(database)/documents/authorityMlsV2/$(conversationId))
+        && canAccessAuthorityMls(authorityMlsParent(conversationId));
+    }
+
+    function validAuthorityMlsSenderDevice(conversationId, data) {
+      return data.senderUid == request.auth.uid
+        && data.senderDeviceId is string
+        && data.senderDeviceId.matches("^[A-Za-z0-9_-]{1,128}$")
+        && data.senderCredential is string
+        && data.senderCredential.matches("^cc-mls:v1:[A-Za-z0-9_-]{2,256}:[A-Za-z0-9_-]{2,256}$")
+        && exists(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)/devices/$(data.senderDeviceId)
+        )
+        && get(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)/devices/$(data.senderDeviceId)
+        ).data.uid == request.auth.uid
+        && get(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)/devices/$(data.senderDeviceId)
+        ).data.credential == data.senderCredential;
+    }
+
+    match /authorityMlsV2/{conversationId}/devices/{deviceId} {
+      allow read: if canAccessAuthorityMlsChild(conversationId);
+      allow create: if !isDemoUser() && (canAccessAuthorityMlsChild(conversationId)
+        && request.resource.data.keys().hasOnly([
+          "uid", "deviceId", "credential", "signingPublicKey", "label", "createdAt"
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.deviceId == deviceId
+        && deviceId.matches("^[A-Za-z0-9_-]{1,128}$")
+        && request.resource.data.credential is string
+        && request.resource.data.credential.matches("^cc-mls:v1:[A-Za-z0-9_-]{2,256}:[A-Za-z0-9_-]{2,256}$")
+        && request.resource.data.signingPublicKey is string
+        && request.resource.data.signingPublicKey.matches("^[A-Za-z0-9_-]{43}$")
+        && request.resource.data.label is string
+        && request.resource.data.label.size() <= 64
+        && request.resource.data.createdAt == request.time);
+      allow update: if !isDemoUser() && (false);
+      allow delete: if !isDemoUser() && (canAccessAuthorityMlsChild(conversationId)
+        && resource.data.uid == request.auth.uid);
+    }
+
+    match /authorityMlsV2/{conversationId}/control/{eventId} {
+      allow read: if canAccessAuthorityMlsChild(conversationId);
+      allow create: if !isDemoUser() && (canAccessAuthorityMlsChild(conversationId)
+        && eventId.matches("^c_[A-Za-z0-9_-]{43}$")
+        && request.resource.data.keys().hasOnly([
+          "senderUid", "senderDeviceId", "senderCredential", "payload", "sequence", "createdAt"
+        ])
+        && validAuthorityMlsSenderDevice(conversationId, request.resource.data)
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() > 0
+        && request.resource.data.payload.size() <= 262144
+        // Cross-platform MLS handshakes are canonical JSON envelopes whose binary fields are
+        // base64url. Their signatures and credential/key bindings are verified by the MLS engine);
+        // Firestore remains an opaque, immutable, size-bounded relay.
+        && request.resource.data.sequence == authorityMlsParent(conversationId).nextControlSequence
+        && request.resource.data.createdAt == request.time
+        && getAfter(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)
+        ).data.nextControlSequence == request.resource.data.sequence + 1
+        && getAfter(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)
+        ).data.lastControlId == eventId);
+      allow update, delete: if !isDemoUser() && (false);
+    }
+
+    match /authorityMlsV2/{conversationId}/messages/{messageId} {
+      allow read: if canAccessAuthorityMlsChild(conversationId);
+      allow create: if !isDemoUser() && (canAccessAuthorityMlsChild(conversationId)
+        && messageId.matches("^m_([A-Za-z0-9_-]{22}|[0-9A-Fa-f]{32})$")
+        && request.resource.data.keys().hasOnly([
+          "senderUid", "senderDeviceId", "senderCredential", "messageId", "contentVersion",
+          "ciphertext", "sequence", "createdAt"
+        ])
+        && validAuthorityMlsSenderDevice(conversationId, request.resource.data)
+        && request.resource.data.messageId == messageId
+        && request.resource.data.contentVersion == 2
+        && request.resource.data.sequence == authorityMlsParent(conversationId).nextApplicationSequence
+        && request.resource.data.ciphertext is string
+        && request.resource.data.ciphertext.size() > 0
+        && request.resource.data.ciphertext.size() <= 900000
+        && request.resource.data.ciphertext.matches("^[A-Za-z0-9_-]+$")
+        && request.resource.data.createdAt == request.time
+        && getAfter(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)
+        ).data.nextApplicationSequence == request.resource.data.sequence + 1
+        && getAfter(
+          /databases/$(database)/documents/authorityMlsV2/$(conversationId)
+        ).data.lastMessageId == messageId);
+      allow update, delete: if !isDemoUser() && (false);
+    }
+
+    // Server-authored, content-free MLS preparation requests. This is deliberately independent of
+    // Web Push permission: only the exact recipient may read their queue, and no client can forge
+    // work for another account or write a peer-selected channel/participant binding.
+    match /authorityMlsPreparationInbox/{recipientUid}/requests/{conversationId} {
+      allow get: if !isDemoUser()
+        && isSignedIn()
+        && request.auth.uid == recipientUid
+        && conversationId.matches("^am2_[A-Za-z0-9_-]{43}$")
+        && resource.data.version == 2
+        && resource.data.conversationId == conversationId
+        && resource.data.recipientUid == recipientUid;
+      // The collection path itself is recipient-scoped and every row is Admin-SDK-only. Rules
+      // cannot safely inspect a wildcard document id while authorizing a collection query, so the
+      // client independently revalidates every row and its canonical MLS parent before use.
+      allow list: if !isDemoUser() && isSignedIn() && request.auth.uid == recipientUid;
+      allow write: if !isDemoUser() && (false);
+    }
+
+    // Content-free message notification metadata written only by the authenticated server route.
+    // It lets every protected web surface (Dashboard, AI and Settings) update its in-app center
+    // without requiring Web Notification permission. Ciphertext and plaintext never enter this path.
+    match /authorityMlsNotificationInbox/{recipientUid}/authorityMlsNotificationEntries/{notificationId} {
+      allow get: if !isDemoUser()
+        && isSignedIn()
+        && request.auth.uid == recipientUid
+        && resource.data.version == 2
+        && resource.data.recipientUid == recipientUid
+        && resource.data.senderUid is string
+        && resource.data.senderUid != recipientUid
+        && resource.data.conversationId is string
+        && resource.data.conversationId.matches("^am2_[A-Za-z0-9_-]{43}$")
+        && resource.data.messageId is string
+        && resource.data.messageId.matches("^[A-Za-z0-9_.:-]{1,180}$")
+        && resource.data.claimedAt is timestamp
+        && resource.data.expireAt is timestamp
+        && notificationId == resource.data.conversationId + "__" + resource.data.messageId;
+      // The collection itself is already recipient-scoped and Admin-SDK-only. As with the MLS
+      // preparation inbox, the client revalidates every row before surfacing it.
+      allow list: if !isDemoUser() && isSignedIn() && request.auth.uid == recipientUid;
+      allow write: if !isDemoUser() && (false);
     }
 
     // Device-ownership record the mobile clients (Android + iOS) must write
@@ -728,8 +1507,8 @@ service cloud.firestore {
     // The backend's assertDeviceOwnership reads rescueDevices/{deviceId} and
     // rejects the challenge with failed-precondition if it does not exist.
     match /rescueDevices/{deviceId} {
-      allow read: if isSignedIn() && resource.data.uid == request.auth.uid;
-      allow create: if hasRescueProfileRole()
+      allow read: if !isDemoUser() && isSignedIn() && resource.data.uid == request.auth.uid;
+      allow create: if !isDemoUser() && (hasRescueProfileRole()
         && validRescueDeviceId(deviceId)
         && request.resource.data.keys().hasOnly([
           'deviceId',
@@ -737,16 +1516,16 @@ service cloud.firestore {
           'updatedAt'
         ])
         && request.resource.data.deviceId == deviceId
-        && request.resource.data.uid == request.auth.uid;
-      allow update: if hasRescueProfileRole()
+        && request.resource.data.uid == request.auth.uid);
+      allow update: if !isDemoUser() && (hasRescueProfileRole()
         && validRescueDeviceId(deviceId)
         && resource.data.uid == request.auth.uid
         && request.resource.data.deviceId == resource.data.deviceId
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'updatedAt'
-        ]);
-      allow delete: if isSignedIn() && resource.data.uid == request.auth.uid;
+        ]));
+      allow delete: if !isDemoUser() && (isSignedIn() && resource.data.uid == request.auth.uid);
     }
 
     function isAdminClaim() {
@@ -756,11 +1535,11 @@ service cloud.firestore {
     }
 
     match /certificates/{certId} {
-      allow read: if isSignedIn() && (
+      allow read: if !isDemoUser() && isSignedIn() && (
         resource.data.ownerUid == request.auth.uid
         || isAdminClaim()
       );
-      allow create, update, delete: if false;
+      allow create, update, delete: if !isDemoUser() && (false);
     }
 
     match /attestation_nonces/{deviceId} {
@@ -768,11 +1547,11 @@ service cloud.firestore {
     }
 
     match /auditLogs/{logId} {
-      allow read: if isAdminClaim()
+      allow read: if !isDemoUser() && (isAdminClaim()
         || (isSignedIn()
           && resource.data.targetUid is string
-          && resource.data.targetUid == request.auth.uid);
-      allow create, update, delete: if false;
+          && resource.data.targetUid == request.auth.uid));
+      allow create, update, delete: if !isDemoUser() && (false);
     }
 
     match /system/{docId} {
@@ -806,6 +1585,17 @@ service cloud.firestore {
     match /messagingTokens/{uid}/tokens/{tokenId} {
       allow read, write: if false;
     }
+    // Server-side idempotency claims for incident task push fan-out. Claim
+    // state is operational metadata and must never be forged or enumerated by
+    // a web/mobile client.
+    match /incidentTaskNotificationClaims/{claimId} {
+      allow read, write: if false;
+    }
+    // Decrypted clients publish only fire times to the authenticated API. The platform scheduler
+    // consumes these documents through Admin SDK; clients must never enumerate or alter them.
+    match /agendaReminderBoards/{boardId} {
+      allow read, write: if false;
+    }
 
     // Signal-protocol (X3DH/PQXDH) prekey distribution — meta doc + one-time key pools in
     // subcollections. Server-only: publish/consume happens exclusively through the
@@ -823,13 +1613,13 @@ service cloud.firestore {
     // (default; no migration needed). Whichever platform flips the "son görülmeyi paylaş" toggle
     // writes it here; every platform syncs its local cache from this doc on startup (cloud wins).
     match /presenceSettings/{uid} {
-      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow get: if !isDemoUser() && isSignedIn() && request.auth.uid == uid;
       allow list: if false;
-      allow create, update: if isSignedIn()
+      allow create, update: if !isDemoUser() && (isSignedIn()
         && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['shareLastSeen', 'updatedAt'])
-        && request.resource.data.shareLastSeen is bool;
-      allow delete: if isSignedIn() && request.auth.uid == uid;
+        && request.resource.data.shareLastSeen is bool);
+      allow delete: if !isDemoUser() && (isSignedIn() && request.auth.uid == uid);
     }
 
     // Lightweight "last seen" presence: one doc per user, written only by its owner.
@@ -839,17 +1629,17 @@ service cloud.firestore {
     // when the owner turned sharing off, no client (stale app version, other platform) can
     // stamp presence — the write is denied here, not merely skipped client-side.
     match /presence/{uid} {
-      allow get: if isSignedIn();
+      allow get: if !isDemoUser() && isSignedIn();
       allow list: if false;
-      allow create, update: if isSignedIn()
+      allow create, update: if !isDemoUser() && (isSignedIn()
         && request.auth.uid == uid
         && request.resource.data.keys().hasOnly(['lastActiveAt'])
         && request.resource.data.lastActiveAt is number
         && (
           !exists(/databases/$(database)/documents/presenceSettings/$(uid))
           || get(/databases/$(database)/documents/presenceSettings/$(uid)).data.shareLastSeen != false
-        );
-      allow delete: if isSignedIn() && request.auth.uid == uid;
+        ));
+      allow delete: if !isDemoUser() && (isSignedIn() && request.auth.uid == uid);
     }
 
     // Message documents hold ONLY E2E ciphertext. Normal mode writes here directly
@@ -857,7 +1647,8 @@ service cloud.firestore {
     // so create rules must enforce the envelope shape the callable would validate.
     match /messages/{messageId} {
       function isMessageParticipant() {
-        return isSignedIn()
+        return !isDemoUser()
+          && isSignedIn()
           && (resource.data.senderUid == request.auth.uid
             || resource.data.recipientUid == request.auth.uid);
       }
@@ -869,6 +1660,7 @@ service cloud.firestore {
       // recipient — which the query's own filter guarantees. Secure (you can only
       // list messages addressed to you) and unblocks the realtime listener.
       allow list: if isSignedIn()
+        && !isDemoUser()
         && resource.data.recipientUid == request.auth.uid;
       // Two envelope shapes share this collection, distinguished by `v`:
       //   v==1  ECIES  — requires ephemeralPubKey + nonce.
@@ -883,7 +1675,7 @@ service cloud.firestore {
         return request.resource.data.v == 2
           && request.resource.data.ctype in ['prekey', 'signal'];
       }
-      allow create: if isSignedIn()
+      allow create: if !isDemoUser() && (isSignedIn()
         && request.resource.data.senderUid == request.auth.uid
         && request.resource.data.recipientUid is string
         && request.resource.data.recipientUid != request.auth.uid
@@ -892,19 +1684,49 @@ service cloud.firestore {
         && request.resource.data.createdAtMs is number
         && request.resource.data.ciphertext is string
         && request.resource.data.ciphertext.size() <= 24000
-        && (validV1Create() || validV2Create());
-      // Delivery/read receipts are separate E2E envelopes. Acknowledgement goes through the
-      // acknowledgeMessage callable, which verifies the recipient and deletes this queued copy.
-      // Clients never mutate a persisted envelope: allowing even a subset of metadata changes
-      // would let a recipient corrupt crypto/routing fields or extend server retention.
-      allow update: if false;
-      allow delete: if false;
+        && (validV1Create() || validV2Create()));
+      // Recipients may attach delivery/read receipts; ciphertext stays immutable.
+      allow update: if !isDemoUser() && (isSignedIn()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.senderUid == resource.data.senderUid
+        && request.resource.data.recipientUid == resource.data.recipientUid
+        && request.resource.data.ciphertext == resource.data.ciphertext);
+      allow delete: if !isDemoUser() && (isMessageParticipant());
     }
 
     match /{panelCollection}/{panelId} {
       allow read: if isAgencyPanelCollection(panelCollection)
         && canReadAgencyPanel(panelId, resource.data);
-      allow create, update: if isAgencyPanelCollection(panelCollection)
+      allow create, update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+        && organizationProfileProjectionUnchanged()
+        // Admin SDK bypasses rules); every browser/mobile role, including a
+        // platform-admin client, must treat the readiness proof as server-owned.
+        && (
+          (resource == null && !("resourceRequestSortReadiness" in request.resource.data))
+          || (resource != null && unchangedField("resourceRequestSortReadiness"))
+        )
+        && (
+          (resource == null && !("resourceRequestScopeReadiness" in request.resource.data))
+          || (resource != null && unchangedField("resourceRequestScopeReadiness"))
+        )
+        // Hierarchy edges are authorization inputs for every dashboard API.
+        // Admin SDK provisioning may maintain them, but no browser/mobile
+        // client (including a platform-admin session) may create or rewrite
+        // one side of the graph independently.
+        && (
+          (
+            resource == null
+            && !("parentPanelId" in request.resource.data)
+            && !("ancestorPanelIds" in request.resource.data)
+            && !("childPanelIds" in request.resource.data)
+          )
+          || (
+            resource != null
+            && unchangedField("parentPanelId")
+            && unchangedField("ancestorPanelIds")
+            && unchangedField("childPanelIds")
+          )
+        )
         && (
           isPlatformAdminUser()
         || (
@@ -928,39 +1750,263 @@ service cloud.firestore {
           && request.resource.data.agencySlug is string
           && request.resource.data.agencySlug == panelId
           && request.resource.data.updatedByUid == request.auth.uid
-          && unchangedField("parentPanelId")
-          && unchangedField("ancestorPanelIds")
         )
-      );
-      allow delete: if isAgencyPanelCollection(panelCollection)
-        && isPlatformAdminUser();
+      ));
+      allow delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+        && isPlatformAdminUser());
+
+      // Incident-command records are versioned, audited and permission-checked by the
+      // server API. Keeping browsers off the collection prevents bypassing optimistic
+      // concurrency and the human-approval decision boundary.
+      match /incidents/{incidentId} {
+        allow read, write: if false;
+
+        // Operational-period plans, safety/accountability records and scalable
+        // entity sidecars inherit the same API-only boundary. Firestore rules
+        // do not cascade from a parent document, so the recursive denial is
+        // required to keep a browser from bypassing validation/audit gates by
+        // writing a subcollection directly.
+        match /{incidentCommandDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Field damage/needs assessments are command-validated, hash-chain
+      // evidenced and written exclusively through the audited assessments API
+      // (offline field sync included). Direct client writes would bypass the
+      // template validation, the receipt ledger and the closure readiness gate.
+      match /assessments/{assessmentId} {
+        allow read, write: if false;
+
+        match /{assessmentDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Muster rosters, answers and immutable event receipts are API-only.
+      // Native employees receive only their own projection through bearer auth.
+      match /musterSettings/{recordId} { allow read, write: if false; }
+      match /musterAutomationEvents/{recordId} { allow read, write: if false; }
+      match /musterSessions/{recordId} { allow read, write: if false; }
+      match /musterRosters/{recordId} { allow read, write: if false; }
+      match /musterResponses/{recordId} { allow read, write: if false; }
+      match /musterEvents/{recordId} { allow read, write: if false; }
+      match /musterDispatches/{recordId} { allow read, write: if false; }
+      match /musterDeliveries/{recordId} { allow read, write: if false; }
+      // Encrypted AAC payloads are retrieved only through scoped, expiring API reads.
+      match /musterVoiceMessages/{recordId} { allow read, write: if false; }
+
+      // Drill/exercise records and their injected synthetic entities are
+      // command-only. Injected signals/requests/incidents carry their own
+      // exerciseId stamp written by the server, never by clients.
+      match /exercises/{exerciseId} {
+        allow read, write: if false;
+
+        match /{exerciseDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Volunteer PII (contact details, consents, screening notes) and the
+      // donation ledger are API-mediated only. All writes flow through the
+      // audited volunteers endpoint so consent stamps and screening trails
+      // cannot be bypassed from a client.
+      match /volunteers/{volunteerId} {
+        allow read, write: if false;
+
+        match /{volunteerDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      match /volunteerShifts/{shiftId} {
+        allow read, write: if false;
+
+        match /{shiftDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      match /donations/{donationId} {
+        allow read, write: if false;
+
+        match /{donationDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Shelter registry and occupancy history carry beneficiary headcounts
+      // — API-mediated only.
+      match /shelters/{shelterId} {
+        allow read, write: if false;
+
+        match /{shelterDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Daily KPI snapshots are materialized by the analytics read path —
+      // clients never read or write them directly.
+      match /dailyKpi/{day} {
+        allow read, write: if false;
+
+        match /{kpiDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Program configuration defines screening tiers and consent policy
+      // versions — admin-only through the settings-permission API surface.
+      match /volunteerSettings/{docId} {
+        allow read, write: if false;
+
+        match /{settingsDocument=**} {
+          allow read, write: if false;
+        }
+      }
+
+      // Multi-incident EOC/MACS priorities and maker-checker decisions are
+      // strategic authorization inputs. They are exposed through the audited
+      // command API only; direct clients may not approve their own proposals.
+      match /eocCoordination/{activationId} {
+        allow read, write: if false;
+      }
+
+      // Trust dossiers contain classified metadata, evidence hashes and policy
+      // decisions. Browser/mobile clients use the authenticated dossier API so
+      // optimistic concurrency, audit and tenant boundaries cannot be bypassed.
+      match /dossiers/{dossierId} {
+        allow read, write: if false;
+      }
 
       match /teams/{teamId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if isAgencyPanelCollection(panelCollection)
-          && isPlatformAdminUser();
+        allow create, update, delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && isPlatformAdminUser());
       }
 
       match /roles/{roleId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if isAgencyPanelCollection(panelCollection)
-          && canManageAgencyAccessControl(panelId);
+        allow create, update, delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && canManageAgencyAccessControl(panelId));
+      }
+
+      match /teamInvites/{inviteId} {
+        allow read, write: if false;
       }
 
       match /orgNodes/{nodeId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if isAgencyPanelCollection(panelCollection)
-          && canManageAgencyAccessControl(panelId);
+        allow create, update, delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && canManageAgencyAccessControl(panelId));
+      }
+
+      // Organization verification evidence metadata/state and immutable
+      // profile history are server-owned operational records. They can contain
+      // manager-only snapshots and must never inherit the broad panel-config
+      // read/write rule. Access is mediated by authenticated API projections.
+      function isServerOnlyOrganizationProfileConfig(docId) {
+        return docId in [
+            "adminProfile",
+            // Workspace defaults are versioned and audited by the settings API.
+            "dashboardWorkspaceLayout",
+            "organizationBranding",
+            "organizationConnectors",
+            "organizationJurisdictionMap",
+            "organizationProfileVerificationState",
+            "organizationProfileRestricted",
+            "organizationProfileActivation",
+            "organizationProfileReminderState",
+            // Internal cursor/lease state for the resource alert scanner. A
+            // client must not be able to rewind it, hold its lease, or hide a
+            // high-volume inventory/request segment from the scheduler.
+            "resourceAlertScanner",
+            // Active/pending request approval matrices and their maker-checker
+            // governance are mediated by the server API. Direct reads would
+            // disclose pending policy; direct writes would bypass publication.
+            "resourceRequestApprovalPolicy",
+            // Lease/cursor/readiness state for the bounded legacy schedule due
+            // migration. Client writes could skip hidden reservations or forge
+            // a ready deployment gate, so every browser/mobile role is denied.
+            "resourceScheduleDueMigration",
+            // Panel-wide proof that every bounded active mutual-aid and
+            // incident personnel duty has a canonical safety-ledger entry.
+            // Forging ready would suppress fatigue/overrun visibility.
+            "resourcePersonnelMissionDutyMigration",
+            // Server-owned proof that the complete legacy responder roster was
+            // indexed for automatic credential state transitions. A forged
+            // ready marker would hide responders from the due scheduler.
+            "resourcePersonnelCredentialReadinessMigration",
+            // Work/rest and fit-for-duty thresholds are safety authorization
+            // inputs, not browser preferences. Only the authenticated API may
+            // publish a versioned panel policy.
+            "resourcePersonnelSafetyPolicy",
+            // A browser must not be able to attest that legacy SKU/GTIN rows
+            // were normalized. Only the bounded Admin/Postgres migration and
+            // server-side first-use verifier may publish this readiness gate.
+            "resourceProductFamilyReadiness",
+            // Canonical plate/serial ownership is an API-only transaction
+            // invariant. A client-forged ready marker would bypass the legacy
+            // duplicate scan and permit two assets to share one identity.
+            "resourceAssetIdentityReadiness"
+          ]
+          || docId.matches("^organizationProfileVerificationRequest_[A-Za-z0-9_-]{1,160}$")
+          // Durable idempotency receipts outlive the incident document's
+          // bounded last-60 field-event projection. They contain actor/task
+          // correlation and are never a browser-readable panel preference.
+          || docId.matches("^incidentFieldEvent_v1_[a-f0-9]{64}$")
+          // Incident-command sidecars include approval state, exchange payloads,
+          // finance evidence, operational assurance and federated COP packages.
+          // They are projected through authenticated APIs only; direct config
+          // access would bypass maker-checker, audit and tenant checks.
+          || docId.matches("^incidentCommand[A-Za-z0-9._:-]{1,220}$")
+          // Closure anchors/lifecycle receipts, signature-dispatch jobs and
+          // qualified mutual-aid travel orders carry actor correlation,
+          // provider references, archive identifiers and fenced state. They
+          // are exposed only through privacy-minimized authenticated APIs.
+          || docId.matches("^incidentClosure_v1_[A-Za-z0-9._:-]{1,160}$")
+          || docId.matches("^incidentClosureAnchor_v1_[A-Za-z0-9._:-]{1,160}_[0-9]{1,12}$")
+          || docId.matches("^incidentClosureOp_v1_[a-f0-9]{64}$")
+          || docId.matches("^incidentClosureDispatch_v1_[A-Za-z0-9._:-]{1,220}$")
+          || docId.matches("^trustDossierOp_v1_[a-f0-9]{64}$")
+          || docId.matches("^trustDossierPolicyPack_v1_tdp_[A-Za-z0-9_-]{20,80}$")
+          || docId.matches("^trustDossierPolicyPackOp_v1_[a-f0-9]{64}$")
+          || docId.matches("^trustDossierPreservation_v1_[a-f0-9]{64}$")
+          || docId == "trustDossierAcceptanceWorkspace_v1"
+          || docId.matches("^trustDossierAcceptanceWorkspaceOp_v1_[a-f0-9]{64}$")
+          || docId.matches("^resourceMutualAidTravelOrder_v1_[a-f0-9]{64}$")
+          || docId.matches("^resourceMutualAidTravelOrderReceipt_v1_[a-f0-9]{64}$")
+          || docId.matches("^resourceMutualAidBusinessAck_v1_[a-f0-9]{64}$")
+          || docId.matches("^resourceMutualAidBusinessAckReceipt_v1_[a-f0-9]{64}$")
+          || docId.matches("^resourceMutualAidInboundBusinessAck_v1_[a-f0-9]{64}$")
+          || docId.matches("^organizationVerificationEvidence_[A-Za-z0-9_-]{1,160}$")
+          || docId.matches("^organizationDomainChallenge_[A-Za-z0-9_-]{1,160}$")
+          || docId.matches("^organizationProfileClaim_[A-Za-z0-9_-]{1,220}$")
+          // Personal views expose an operator's private search/incident context;
+          // shared views are versioned and manager-governed. Both go through the
+          // authenticated API so a browser cannot bypass ownership or optimistic
+          // concurrency by writing panel config directly.
+          || docId.matches("^resourceRequestView_v1_[a-f0-9]{32}$")
+          || docId.matches("^organizationProfileHistory_v[0-9]{12}$");
       }
 
       match /config/{docId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && !isServerOnlyOrganizationProfileConfig(docId)
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if isAgencyPanelCollection(panelCollection)
-          && canManageAgencyAccessControl(panelId);
+        allow create: if !isDemoUser() && (!isServerOnlyOrganizationProfileConfig(docId)
+          && isAgencyPanelCollection(panelCollection)
+          && canManageAgencyAccessControl(panelId));
+        allow update: if !isDemoUser() && (!isServerOnlyOrganizationProfileConfig(docId)
+          && isAgencyPanelCollection(panelCollection)
+          && canManageAgencyAccessControl(panelId));
+        allow delete: if !isDemoUser() && (!isServerOnlyOrganizationProfileConfig(docId)
+          && isAgencyPanelCollection(panelCollection)
+          && canManageAgencyAccessControl(panelId));
       }
 
       match /auditLogs/{logId} {
@@ -976,21 +2022,24 @@ service cloud.firestore {
         // validates the event shape, and redacts PII — see
         // lib/audit-log-server.ts. Without this, any admin could forge
         // a SUCCESS entry under another user's uid via the client SDK.
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && hasDashboardAccess()
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if false;
+        allow create, update, delete: if !isDemoUser() && (false);
       }
 
       match /workflows/{workflowId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create, update, delete: if false;
+        allow create, update, delete: if !isDemoUser() && (false);
 
         match /executions/{executionId} {
-          allow read: if isAgencyPanelCollection(panelCollection)
+          allow read: if !isDemoUser()
+            && isAgencyPanelCollection(panelCollection)
             && canReadAgencyPanelFromParent(panelCollection, panelId);
-          allow create, update, delete: if false;
+          allow create, update, delete: if !isDemoUser() && (false);
         }
 
         // Secret material — admin SDK only. Clients must use the webhook-config API.
@@ -999,6 +2048,31 @@ service cloud.firestore {
         }
 
         // AI agent conversation memory — admin SDK only.
+        match /aiMemory/{sessionId} {
+          allow read, write: if false;
+          match /messages/{messageId} {
+            allow read, write: if false;
+          }
+        }
+      }
+
+      // Autonomous Agents domain. Mutations go through the panel-scoped API;
+      // dashboard clients may read their panel's agent cards and run history.
+      match /agents/{agentId} {
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId);
+        allow create, update, delete: if !isDemoUser() && (false);
+
+        match /runs/{runId} {
+          allow read: if !isDemoUser()
+            && isAgencyPanelCollection(panelCollection)
+            && canReadAgencyPanelFromParent(panelCollection, panelId);
+          allow create, update, delete: if !isDemoUser() && (false);
+        }
+
+        // Autonomous agent memory — server runtime only. Keeping this under
+        // the agent makes ownership independent from the workflow adapter.
         match /aiMemory/{sessionId} {
           allow read, write: if false;
           match /messages/{messageId} {
@@ -1050,33 +2124,84 @@ service cloud.firestore {
         // A combined `read, write` rule with a ternary on `resource == null`
         // confuses the static analyzer and rejects valid `where("userId", "==", auth.uid)`
         // list queries with "Missing or insufficient permissions".
-        allow read: if isSignedIn()
+        allow read: if !isDemoUser()
+          && isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && resource.data.userId == request.auth.uid;
 
-        allow create: if isSignedIn()
+        allow create: if !isDemoUser() && (isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.resource.data.userId == request.auth.uid;
+          && request.resource.data.userId == request.auth.uid);
 
-        allow update: if isSignedIn()
+        allow update: if !isDemoUser() && (isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && resource.data.userId == request.auth.uid
-          && request.resource.data.userId == request.auth.uid;
+          && request.resource.data.userId == request.auth.uid);
 
-        allow delete: if isSignedIn()
+        allow delete: if !isDemoUser() && (isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && resource.data.userId == request.auth.uid;
+          && resource.data.userId == request.auth.uid);
 
         match /messages/{messageId} {
-          allow read, write: if isSignedIn()
+          allow read: if !isDemoUser()
+            && isSignedIn()
             && isAgencyPanelCollection(panelCollection)
             && canReadAgencyPanelFromParent(panelCollection, panelId)
             && get(/databases/$(database)/documents/$(panelCollection)/$(panelId)/chats/$(chatId)).data.userId == request.auth.uid;
+          allow write: if !isDemoUser() && (isSignedIn()
+            && isAgencyPanelCollection(panelCollection)
+            && canReadAgencyPanelFromParent(panelCollection, panelId)
+            && get(/databases/$(database)/documents/$(panelCollection)/$(panelId)/chats/$(chatId)).data.userId == request.auth.uid);
         }
+      }
+
+      // Denormalized, user-scoped AI indexes. They turn Library and cross-chat search from an
+      // N+1 walk over every chat/messages subcollection into one bounded panel query. The client
+      // must include `where(userId == auth.uid)` so Firestore can prove every listed row is owned.
+      match /chatSearch/{entryId} {
+        allow read: if !isDemoUser()
+          && isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid;
+        allow create: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && request.resource.data.userId == request.auth.uid);
+        allow update: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == request.auth.uid);
+        allow delete: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid);
+      }
+
+      match /chatLibrary/{entryId} {
+        allow read: if !isDemoUser()
+          && isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid;
+        allow create: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && request.resource.data.userId == request.auth.uid);
+        allow update: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == request.auth.uid);
+        allow delete: if !isDemoUser() && (isSignedIn()
+          && isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && resource.data.userId == request.auth.uid);
       }
 
       // Private 1:1 staff conversations. Separate from /secureMessages on purpose: that one is the
@@ -1097,61 +2222,10 @@ service cloud.firestore {
       // access (Kurul 2021/1187, 250.000 TL for this shape of access). Oversight, if it is ever
       // required, belongs in a disclosed archival channel behind a policy — not in this rule.
       match /directMessages/{messageId} {
-        function inPanel() {
-          return isAgencyPanelCollection(panelCollection)
-            && canReadAgencyPanelFromParent(panelCollection, panelId);
-        }
-        // `read` covers get AND list, and the two cannot carry the same conditions here. A list is
-        // authorised against the QUERY's constraints, never against the documents it would return:
-        // `array-contains` discharges `uid in resource.data.participants`, but no query constraint
-        // can express a TYPE assertion, so `participants is list` is undischargeable and Firestore
-        // refuses the whole subscription with permission-denied. Written as a single `read` rule it
-        // took the dashboard's entire 1:1 messaging offline for every user in every panel.
-        //
-        // So: keep the type guard on `get`, where it is evaluable and load-bearing — CEL's `in`
-        // tests MAP KEYS too, so without it a document whose `participants` is a map keyed by the
-        // caller's uid would read as authorised. Clients cannot write that shape (create below
-        // demands a list of 1..2), but an Admin-SDK path could. On `list` the guard is unnecessary
-        // as well as impossible: array-contains matches only array members, so a map-valued field
-        // can never appear in the result set.
-        allow get: if inPanel()
-          && resource.data.participants is list
-          && request.auth.uid in resource.data.participants;
-        allow list: if inPanel()
-          && request.auth.uid in resource.data.participants;
-        // The full set the dashboard writes — this collection has exactly one writer
-        // (lib/messaging/direct.ts sendDirectMessage), and its three object spreads are closed:
-        // attachments contribute attMeta+attMetaNonce, link previews lpMeta+lpNonce, replies
-        // replyToId. Everything else a message carries — filenames, sizes, voice-note durations,
-        // shared locations, call logs — rides INSIDE the encrypted blobs, not as document fields.
-        // Without this, a member can bury arbitrary payload in a log that is immutable and
-        // undeletable at the rules layer (update/delete are both false below).
-        allow create: if inPanel()
-          && request.resource.data.keys().hasOnly([
-            "senderUid", "senderName", "recipientUid", "recipientName", "participants",
-            "keyId", "nonce", "ciphertext", "createdAt",
-            "attMeta", "attMetaNonce", "lpMeta", "lpNonce", "replyToId",
-            // Per-conversation encryption (lib/messaging/per-message-seal.ts). Ship these BEFORE any
-            // client writes the shape: a rules deploy and a client deploy are not atomic, and an
-            // allowlist that omits them denies the write outright rather than degrading it.
-            "senderDeviceId", "envelopes",
-          ])
-          && (!("envelopes" in request.resource.data) || request.resource.data.envelopes is map)
-          && request.resource.data.senderUid == request.auth.uid
-          // `hasOnly` is a SUBSET check, so without this `createdAt` could be omitted entirely or
-          // set to any value. The listener is `orderBy createdAt desc, limit 200` with no pagination
-          // (lib/messaging/direct.ts:150-157), so 200 documents dated in the year 2100 permanently
-          // occupy the top of every query and evict a colleague's whole visible history — in a
-          // collection where update and delete are both false, so there is no undoing it.
-          // All three clients write serverTimestamp(), which the server substitutes before rules
-          // run, so pinning it to request.time costs them nothing.
-          && request.resource.data.createdAt == request.time
-          && request.resource.data.participants is list
-          && request.resource.data.participants.size() >= 1
-          && request.resource.data.participants.size() <= 2
-          && request.resource.data.senderUid in request.resource.data.participants
-          && request.resource.data.recipientUid in request.resource.data.participants;
-        allow update, delete: if false;
+        // The old panel AES key was service-issued, so even participant-scoped documents cannot be
+        // described as E2EE. Preserve the bytes for a deliberate retention migration, but expose no
+        // client read/write surface once AuthorityChat MLS v2 is active.
+        allow read, write: if false;
       }
 
       // Per-DEVICE key directory. Substrate for per-conversation encryption: today a member has one
@@ -1174,9 +2248,10 @@ service cloud.firestore {
       // identity. `update` exists solely to refresh the label; the key is pinned to its stored value,
       // so an entry's key can never change once written.
       match /memberDevices/{memberUid}/devices/{deviceId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && request.auth.uid == memberUid
           && request.resource.data.keys().hasOnly(["uid", "publicKey", "label", "addedAt"])
@@ -1186,8 +2261,8 @@ service cloud.firestore {
           && request.resource.data.publicKey.size() <= 200
           && request.resource.data.label is string
           && request.resource.data.label.size() <= 64
-          && request.resource.data.addedAt == request.time;
-        allow update: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.addedAt == request.time);
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && request.auth.uid == memberUid
           && request.resource.data.keys().hasOnly(["uid", "publicKey", "label", "addedAt"])
@@ -1195,23 +2270,16 @@ service cloud.firestore {
           && request.resource.data.uid == request.auth.uid
           && request.resource.data.label is string
           && request.resource.data.label.size() <= 64
-          && request.resource.data.addedAt == request.time;
-        allow delete: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.addedAt == request.time);
+        allow delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.auth.uid == memberUid;
+          && request.auth.uid == memberUid);
       }
 
-      // The panel's shared ROOM. Every member reads and posts here — that is the intent, not a
-      // gap: the mobile authority screens render it as a single agency-wide thread. Private pairs
-      // live in /directMessages above. Content is encrypted with the per-agency key
-      // (issueAgencyMessagingKey), so the server only ever stores ciphertext. Immutable log.
+      // Retired agency-room history. Stored bytes remain for an explicit retention migration, but
+      // no client can read or write them after the verified MLS-v2 cutover.
       match /secureMessages/{messageId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
-          && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
-          && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.resource.data.senderUid == request.auth.uid;
-        allow update, delete: if false;
+        allow read, write: if false;
       }
 
       // Read-receipt cursors (metadata only). Any agency member reads; a member may write only
@@ -1219,13 +2287,18 @@ service cloud.firestore {
       // See the hierarchy copy above: doc id is `${viewerUid}__${partnerUid}` and clients read it
       // by id, so the pair is gated off the id itself.
       match /readReceipts/{receiptId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && (receiptId.split("__")[0] == request.auth.uid
             || receiptId.split("__")[1] == request.auth.uid);
-        allow write: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.resource.data.viewerUid == request.auth.uid;
+          && validMessageReceipt(receiptId));
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && canReadAgencyPanelFromParent(panelCollection, panelId)
+          && validMessageReceipt(receiptId)
+          && messageReceiptMovesForward());
       }
 
       // Typing indicators (metadata only). A member writes only their own doc (id == uid).
@@ -1233,29 +2306,32 @@ service cloud.firestore {
       // uid, so a thread whose partner has never typed has no document, and dereferencing a null
       // `resource` errors the rule into a denial. See the note there.
       match /typing/{typingUid} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && (typingUid == request.auth.uid
             || resource == null
             || resource.data.to == request.auth.uid);
-        allow write: if isAgencyPanelCollection(panelCollection)
+        allow write: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.resource.data.uid == request.auth.uid;
+          && request.resource.data.uid == request.auth.uid);
       }
 
-      // WebRTC call signals (SDP/ICE metadata). Members read; a member creates only their own
-      // (from == uid) and may delete their own. Never edited.
+      // Exact SFU-v2 ring metadata only; no SDP/ICE or cross-scope target can be written here.
       match /callSignals/{signalId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
           && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && request.resource.data.from == request.auth.uid;
-        allow delete: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.from == request.auth.uid
+          && validAuthoritySfuCallSignal(request.resource.data, "agency", panelId)
+          && agencyCallParticipant(request.resource.data.to, panelId));
+        allow delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId)
-          && resource.data.from == request.auth.uid;
-        allow update: if false;
+          && resource.data.from == request.auth.uid);
+        allow update: if !isDemoUser() && (false);
       }
 
       // Agency-internal encrypted agenda (calendar / notes / checklist). Reads share the
@@ -1268,9 +2344,10 @@ service cloud.firestore {
       // time are immutable, and timestamps must be server time so the createdAt-ordered query
       // window can't be gamed.
       match /agendaItems/{itemId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && hasPanelReadAccess()
           && canReadAgencyByKey(panelId)
           && request.resource.data.keys()
@@ -1283,8 +2360,8 @@ service cloud.firestore {
           && request.resource.data.ciphertext is string
           && request.resource.data.ciphertext.size() <= 24000
           && request.resource.data.createdAt == request.time
-          && request.resource.data.updatedAt == request.time;
-        allow update: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.updatedAt == request.time);
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && hasPanelReadAccess()
           && canReadAgencyByKey(panelId)
           && request.resource.data.diff(resource.data).affectedKeys()
@@ -1295,10 +2372,13 @@ service cloud.firestore {
           && request.resource.data.nonce.size() <= 64
           && request.resource.data.ciphertext is string
           && request.resource.data.ciphertext.size() <= 24000
-          && request.resource.data.updatedAt == request.time;
-        allow delete: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.updatedAt == request.time);
+        allow delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && hasPanelReadAccess()
-          && canReadAgencyByKey(panelId);
+          && canReadAgencyByKey(panelId)
+          // Shared editing remains collaborative (assignees must be able to complete tasks), but
+          // permanent removal is limited to the author or an agency access manager.
+          && (resource.data.authorUid == request.auth.uid || isDashboardAccessManager()));
       }
 
       // Per-user PRIVATE agenda. Same sealed-blob storage as agendaItems, but the path names the
@@ -1307,11 +2387,12 @@ service cloud.firestore {
       // owner must still be a key-holding member of this panel (the payload is sealed with the
       // panel's agency key under a personal AAD namespace).
       match /personalAgenda/{ownerUid}/items/{itemId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
+        allow read: if !isDemoUser()
+          && isAgencyPanelCollection(panelCollection)
           && request.auth.uid == ownerUid
           && hasPanelReadAccess()
           && canReadAgencyByKey(panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && request.auth.uid == ownerUid
           && hasPanelReadAccess()
           && canReadAgencyByKey(panelId)
@@ -1324,8 +2405,8 @@ service cloud.firestore {
           && request.resource.data.ciphertext is string
           && request.resource.data.ciphertext.size() <= 24000
           && request.resource.data.createdAt == request.time
-          && request.resource.data.updatedAt == request.time;
-        allow update: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.updatedAt == request.time);
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && request.auth.uid == ownerUid
           && hasPanelReadAccess()
           && canReadAgencyByKey(panelId)
@@ -1337,27 +2418,64 @@ service cloud.firestore {
           && request.resource.data.nonce.size() <= 64
           && request.resource.data.ciphertext is string
           && request.resource.data.ciphertext.size() <= 24000
-          && request.resource.data.updatedAt == request.time;
-        allow delete: if isAgencyPanelCollection(panelCollection)
+          && request.resource.data.updatedAt == request.time);
+        allow delete: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && request.auth.uid == ownerUid
           && hasPanelReadAccess()
-          && canReadAgencyByKey(panelId);
+          && canReadAgencyByKey(panelId));
+      }
+
+      // Explicit opt-in, content-free availability projection. There is exactly one bounded
+      // document per owner, under their auth uid. Parallel numeric arrays keep event content out of
+      // the schema while reducing an update from hundreds of billed writes/listener reads to one.
+      // The write audience must exactly match the owner's current preference, so an older request
+      // cannot re-grant somebody after that preference has changed.
+      match /agendaAvailability/{ownerUid} {
+        allow get: if isAgendaKeyMember(panelCollection, panelId)
+          && (resource.data.uid == request.auth.uid
+            || (resource.data.allowedUids is list
+              && request.auth.uid in resource.data.allowedUids));
+        allow list: if isAgendaKeyMember(panelCollection, panelId)
+          && request.auth.uid in resource.data.allowedUids;
+        allow create, update: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
+          && ownerUid == request.auth.uid
+          && request.resource.data.keys().hasOnly(["uid", "allowedUids", "starts", "ends", "schemaVersion", "updatedAt"])
+          && request.resource.data.uid == ownerUid
+          && request.resource.data.allowedUids is list
+          && request.resource.data.allowedUids.size() <= 64
+          && userDoc().preferences is map
+          && userDoc().preferences.agenda is map
+          && userDoc().preferences.agenda.shareAvailability == true
+          && userDoc().preferences.agenda.availabilityShareUids is list
+          && userDoc().preferences.agenda.availabilityShareUids.size() > 0
+          && userDoc().preferences.agenda.availabilityShareUids.size() <= 63
+          && request.resource.data.allowedUids[0] == ownerUid
+          && request.resource.data.allowedUids.size()
+            == userDoc().preferences.agenda.availabilityShareUids.size() + 1
+          && request.resource.data.allowedUids.toSet()
+            == userDoc().preferences.agenda.availabilityShareUids.toSet().union([ownerUid].toSet())
+          && request.resource.data.starts is list
+          && request.resource.data.ends is list
+          && request.resource.data.starts.size() == request.resource.data.ends.size()
+          && request.resource.data.starts.size() <= 499
+          && request.resource.data.schemaVersion == 2
+          && request.resource.data.updatedAt == request.time);
+        allow delete: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
+          && resource.data.uid == request.auth.uid);
       }
 
       // ── Zero-knowledge agenda key layer ────────────────────────────────────────────────────────
       // The Agenda Content Key is generated on a client and wrapped to each member's identity key;
-      // the server stores only sealed wraps and can decrypt nothing. NOTE: these rules are necessary
-      // but NOT sufficient for the "operator can't read" guarantee — a Firestore-admin can self-add
-      // as a member, so the property ultimately rests on honest clients only ever wrapping the key to
-      // members whose identity a HUMAN has approved (safety-number verified). See lib/messaging/
-      // agenda-keyring.ts (approval-gated backfill) + agenda-pinning.ts (TOFU + approval).
+      // the server stores only sealed wraps and can decrypt nothing. Key distribution trusts panel
+      // authentication: rules require each member to publish only under their own auth.uid, and an
+      // online key-holder automatically wraps to authenticated members without an operator prompt.
 
       // Panel-scoped identity SPKI mirror. A member may publish/rotate ONLY their own key
       // (auth.uid == uid — the single most load-bearing constraint here: it blocks publishing a key
       // under a victim's uid, the real MITM). Peers TOFU-pin + re-verify on change client-side.
       match /memberKeys/{uid} {
         allow read: if isAgendaKeyMember(panelCollection, panelId);
-        allow create, update: if isAgendaKeyMember(panelCollection, panelId)
+        allow create, update: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
           && request.auth.uid == uid
           && request.resource.data.keys().hasOnly(["publicKey", "alg", "updatedAt"])
           && request.resource.data.publicKey is string
@@ -1365,8 +2483,8 @@ service cloud.firestore {
           && request.resource.data.publicKey.size() <= 200
           && request.resource.data.alg is string
           && request.resource.data.alg.size() <= 32
-          && request.resource.data.updatedAt == request.time;
-        allow delete: if false;
+          && request.resource.data.updatedAt == request.time);
+        allow delete: if !isDemoUser() && (false);
       }
 
       // Immutable epoch metadata. The doc id MUST equal the epoch number (string(epoch)), which both
@@ -1378,7 +2496,7 @@ service cloud.firestore {
         // member can't mint an arbitrarily high epoch. The doc id must equal the epoch number, which
         // makes create-if-absent the concurrency guard (colliding minters — one wins). Clients also
         // only ever adopt an epoch they can actually unwrap, so a phantom epoch is harmless.
-        allow create: if isAgendaKeyMember(panelCollection, panelId)
+        allow create: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
           && request.resource.data.keys().hasOnly(["epoch", "createdBy", "createdAt"])
           && request.resource.data.epoch is int
           && request.resource.data.epoch > 0
@@ -1388,18 +2506,18 @@ service cloud.firestore {
             || exists(/databases/$(database)/documents/$(panelCollection)/$(panelId)/agendaKeys/$(string(request.resource.data.epoch - 1)))
           )
           && request.resource.data.createdBy == request.auth.uid
-          && request.resource.data.createdAt == request.time;
-        allow update, delete: if false;
+          && request.resource.data.createdAt == request.time);
+        allow update, delete: if !isDemoUser() && (false);
 
         // The content key sealed to one recipient's identity key. Anyone may READ any wrap (the seal,
         // not the ACL, provides confidentiality — a wrap is undecryptable without the recipient's
         // device key), which lets a key-holder see who still needs a wrap. A member may CREATE only
         // wraps they authored (wrappedBy == auth.uid). Wraps are immutable; only the RECIPIENT may
         // delete their own (device recovery + poison eviction) — no insider can evict another member.
-        match /wraps/{recipientUid} {
+        match /wraps/{recipientId} {
           allow read: if isAgendaKeyMember(panelCollection, panelId);
-          allow create: if isAgendaKeyMember(panelCollection, panelId)
-            && request.resource.data.keys().hasOnly(["ephemeralPublicKey", "nonce", "ciphertext", "wrappedBy", "alg", "createdAt"])
+          allow create: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
+            && request.resource.data.keys().hasOnly(["ephemeralPublicKey", "nonce", "ciphertext", "wrappedBy", "wrappedByDeviceId", "recipientUid", "recipientDeviceId", "alg", "createdAt"])
             && request.resource.data.wrappedBy == request.auth.uid
             && request.resource.data.ephemeralPublicKey is string
             && request.resource.data.ephemeralPublicKey.size() <= 200
@@ -1409,26 +2527,58 @@ service cloud.firestore {
             && request.resource.data.ciphertext.size() <= 512
             && request.resource.data.alg is string
             && request.resource.data.alg.size() <= 64
-            && request.resource.data.createdAt == request.time;
-          allow update: if false;
-          allow delete: if isAgendaKeyMember(panelCollection, panelId)
-            && request.auth.uid == recipientUid;
+            && request.resource.data.createdAt == request.time
+            && (
+              // New multi-device shape: the path and both identities are bound to enrolled devices.
+              (
+                request.resource.data.keys().hasAll(["wrappedByDeviceId", "recipientUid", "recipientDeviceId"])
+                && request.resource.data.recipientDeviceId == recipientId
+                && request.resource.data.recipientUid is string
+                && request.resource.data.wrappedByDeviceId is string
+                && exists(/databases/$(database)/documents/$(panelCollection)/$(panelId)/memberDevices/$(request.resource.data.recipientUid)/devices/$(recipientId))
+                && exists(/databases/$(database)/documents/$(panelCollection)/$(panelId)/memberDevices/$(request.auth.uid)/devices/$(request.resource.data.wrappedByDeviceId))
+              )
+              // Legacy UID-only wraps remain creatable during rolling deployment.
+              || !request.resource.data.keys().hasAny(["wrappedByDeviceId", "recipientUid", "recipientDeviceId"])
+            ));
+          allow update: if !isDemoUser() && (false);
+          allow delete: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
+            && (
+              ("recipientUid" in resource.data && request.auth.uid == resource.data.recipientUid)
+              || (!("recipientUid" in resource.data) && request.auth.uid == recipientId)
+            ));
         }
       }
 
       // A new device asks to be re-wrapped into the current epoch. A member posts only their own
       // request (auth.uid == uid); any member may DELETE a request (the fulfiller clears it after
       // wrapping — a self-only delete would break fulfilment).
-      match /keyRequests/{uid} {
+      match /keyRequests/{requestId} {
         allow read: if isAgendaKeyMember(panelCollection, panelId);
-        allow create, update: if isAgendaKeyMember(panelCollection, panelId)
-          && request.auth.uid == uid
-          && request.resource.data.keys().hasOnly(["publicKey", "requestedAt"])
+        allow create, update: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId)
+          && request.resource.data.keys().hasOnly(["uid", "deviceId", "publicKey", "requestedThroughEpoch", "requestedAt"])
           && request.resource.data.publicKey is string
           && request.resource.data.publicKey.size() > 0
           && request.resource.data.publicKey.size() <= 200
-          && request.resource.data.requestedAt == request.time;
-        allow delete: if isAgendaKeyMember(panelCollection, panelId);
+          && (!request.resource.data.keys().hasAny(["requestedThroughEpoch"])
+            || (request.resource.data.requestedThroughEpoch is int
+              && request.resource.data.requestedThroughEpoch >= 0
+              && request.resource.data.requestedThroughEpoch <= 10000))
+          && request.resource.data.requestedAt == request.time
+          && (
+            (
+              request.resource.data.keys().hasAll(["uid", "deviceId"])
+              && request.resource.data.uid == request.auth.uid
+              && request.resource.data.deviceId == requestId
+              && exists(/databases/$(database)/documents/$(panelCollection)/$(panelId)/memberDevices/$(request.auth.uid)/devices/$(requestId))
+              && get(/databases/$(database)/documents/$(panelCollection)/$(panelId)/memberDevices/$(request.auth.uid)/devices/$(requestId)).data.publicKey == request.resource.data.publicKey
+            )
+            || (
+              !request.resource.data.keys().hasAny(["uid", "deviceId"])
+              && request.auth.uid == requestId
+            )
+          ));
+        allow delete: if !isDemoUser() && (isAgendaKeyMember(panelCollection, panelId));
       }
 
       match /accountDeletionRequests/{requestUid} {
@@ -1439,7 +2589,7 @@ service cloud.firestore {
             || isDashboardAccessManager()
           )
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isSignedIn()
+        allow create: if !isDemoUser() && (isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && request.auth.uid == requestUid
           && request.resource.data.uid == request.auth.uid
@@ -1448,8 +2598,8 @@ service cloud.firestore {
             hasDashboardAccess()
             || hasRescueProfileRole()
           )
-          && canReadAgencyByKey(panelId);
-        allow update: if isSignedIn()
+          && canReadAgencyByKey(panelId));
+        allow update: if !isDemoUser() && (isSignedIn()
           && isAgencyPanelCollection(panelCollection)
           && (
             isPlatformAdminUser()
@@ -1478,25 +2628,33 @@ service cloud.firestore {
               request.resource.data.status == "rejected"
               && request.resource.data.rejectedByUid == request.auth.uid
             )
-          );
-        allow delete: if false;
+          ));
+        allow delete: if !isDemoUser() && (false);
       }
 
       match /responders/{responderId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && responderOperationalProjectionUnchanged()
+          // `updatedAt` is the roster pagination key. Binding it to request.time both requires a
+          // Firestore Timestamp and prevents a device clock from pinning or burying itself in the
+          // operations roster. Trusted API/Admin SDK writers bypass rules and stamp the same
+          // field with FieldValue.serverTimestamp().
+          && request.resource.data.updatedAt == request.time
           && (
             isPlatformAdminUser()
           || (
             canWriteRescuePanel(panelId)
             && request.resource.data.uid == request.auth.uid
             && request.resource.data.agency is string
-            && writeAgencyMatchesUser(request.resource.data.agency)
+            && writeAgencyMatchesPanel(panelCollection, panelId, request.resource.data.agency)
             && request.resource.data.responderDeviceId == responderId
           )
-        );
-        allow update: if isAgencyPanelCollection(panelCollection)
+        ));
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
+          && responderOperationalProjectionUnchanged()
+          && request.resource.data.updatedAt == request.time
           && (
             isPlatformAdminUser()
           || (
@@ -1505,7 +2663,7 @@ service cloud.firestore {
             && resource.data.uid == request.auth.uid
             && request.resource.data.uid == resource.data.uid
             && request.resource.data.agency is string
-            && writeAgencyMatchesUser(request.resource.data.agency)
+            && writeAgencyMatchesPanel(panelCollection, panelId, request.resource.data.agency)
             && (
               !("agency" in resource.data)
               || request.resource.data.agency == resource.data.agency
@@ -1516,8 +2674,8 @@ service cloud.firestore {
             )
             && request.resource.data.responderDeviceId == responderId
           )
-        );
-        allow delete: if false;
+        ));
+        allow delete: if !isDemoUser() && (false);
 
         // Breadcrumb trail of the responder's own movement — one point per SUCCESSFUL online
         // delivery that carried a responder GPS fix (clients space points out: skip if the last
@@ -1528,7 +2686,7 @@ service cloud.firestore {
         match /track/{pointId} {
           allow read: if isAgencyPanelCollection(panelCollection)
             && canReadAgencyPanelFromParent(panelCollection, panelId);
-          allow create: if isAgencyPanelCollection(panelCollection)
+          allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
             && (
               isPlatformAdminUser()
             || (
@@ -1548,19 +2706,19 @@ service cloud.firestore {
               && exists(/databases/$(database)/documents/rescueDevices/$(responderId))
               && get(/databases/$(database)/documents/rescueDevices/$(responderId)).data.uid == request.auth.uid
               && request.resource.data.agency is string
-              && writeAgencyMatchesUser(request.resource.data.agency)
+              && writeAgencyMatchesPanel(panelCollection, panelId, request.resource.data.agency)
               && request.resource.data.capturedAtMillis is int
               && request.resource.data.capturedAtMillis > 0
             )
-          );
-          allow update, delete: if false;
+          ));
+          allow update, delete: if !isDemoUser() && (false);
         }
       }
 
       match /signals/{signalId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow create: if isAgencyPanelCollection(panelCollection)
+        allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && (
             isPlatformAdminUser()
           || (
@@ -1568,8 +2726,8 @@ service cloud.firestore {
             && signalCreateKeysAllowed()
             && validActiveSignalWrite(signalId, request.resource.data)
           )
-        );
-        allow update: if isAgencyPanelCollection(panelCollection)
+        ));
+        allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
           && (
             isPlatformAdminUser()
           || (
@@ -1581,24 +2739,24 @@ service cloud.firestore {
               || request.resource.data.signalId == resource.data.signalId
             )
           )
-        );
-        allow delete: if false;
+        ));
+        allow delete: if !isDemoUser() && (false);
 
         match /reporters/{responderId} {
           allow read: if isAgencyPanelCollection(panelCollection)
             && canReadAgencyPanelFromParent(panelCollection, panelId);
-          allow create: if isAgencyPanelCollection(panelCollection)
+          allow create: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
             && (
               isPlatformAdminUser()
             || (
               canWriteRescuePanel(panelId)
               && request.resource.data.uid == request.auth.uid
               && request.resource.data.agency is string
-              && writeAgencyMatchesUser(request.resource.data.agency)
+              && writeAgencyMatchesPanel(panelCollection, panelId, request.resource.data.agency)
               && request.resource.data.responderDeviceId == responderId
             )
-          );
-          allow update: if isAgencyPanelCollection(panelCollection)
+          ));
+          allow update: if !isDemoUser() && (isAgencyPanelCollection(panelCollection)
             && (
               isPlatformAdminUser()
             || (
@@ -1607,7 +2765,7 @@ service cloud.firestore {
               && resource.data.uid == request.auth.uid
               && request.resource.data.uid == resource.data.uid
               && request.resource.data.agency is string
-              && writeAgencyMatchesUser(request.resource.data.agency)
+              && writeAgencyMatchesPanel(panelCollection, panelId, request.resource.data.agency)
               && (
                 !("agency" in resource.data)
                 || request.resource.data.agency == resource.data.agency
@@ -1618,8 +2776,8 @@ service cloud.firestore {
               )
               && request.resource.data.responderDeviceId == responderId
             )
-          );
-          allow delete: if false;
+          ));
+          allow delete: if !isDemoUser() && (false);
         }
 
         // SOS ops timeline (acknowledge/assign/resolve/reopen/note). Written
@@ -1628,17 +2786,16 @@ service cloud.firestore {
         match /events/{eventId} {
           allow read: if isAgencyPanelCollection(panelCollection)
             && canReadAgencyPanelFromParent(panelCollection, panelId);
-          allow write: if false;
+          allow write: if !isDemoUser() && (false);
         }
       }
 
-      // Managed inventory (personnel, vehicles, equipment, supplies,
-      // facilities). Written ONLY server-side via /api/dashboard/resources
-      // (Admin SDK bypasses rules); panel members read it.
+      // Managed inventory includes balances, reservations, active count-session
+      // pointers and custody metadata. It is API-only: direct reads would bypass
+      // the blind-count DTO and reveal the book balance to a second counter.
+      // Admin SDK bypasses rules; browser/mobile callers use authorized APIs.
       match /resources/{resourceId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
-          && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow write: if false;
+        allow read, write: if false;
       }
 
       // Operator-drawn map annotations (perimeters, evacuation zones, sector
@@ -1649,22 +2806,124 @@ service cloud.firestore {
       match /mapAnnotations/{annotationId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow write: if false;
+        allow write: if !isDemoUser() && (false);
       }
 
-      // Resource-request / tasking flow (ICS-213RR). Written ONLY server-side
-      // via /api/dashboard/resource-requests (Admin SDK bypasses rules); panel
-      // members read the kanban board + each request's timeline.
+      // Resource-request / tasking flow (ICS-213RR). Every read and mutation is
+      // mediated by /api/dashboard/resource-requests (Admin SDK bypasses rules),
+      // which applies draft/archive visibility and field-level redaction. Direct
+      // client reads would bypass those checks, including timeline/version data.
       match /resourceRequests/{requestId} {
-        allow read: if isAgencyPanelCollection(panelCollection)
-          && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow write: if false;
+        allow read, write: if false;
 
         match /events/{eventId} {
-          allow read: if isAgencyPanelCollection(panelCollection)
-            && canReadAgencyPanelFromParent(panelCollection, panelId);
-          allow write: if false;
+          allow read, write: if false;
         }
+
+        match /versions/{versionId} {
+          allow read, write: if false;
+        }
+      }
+
+      // Idempotency claims, operation receipts and request counters are internal
+      // transaction-control records. Exposing them would leak request metadata;
+      // accepting client writes would permit replay/conflict and sequence bypasses.
+      match /requestClaims/{claimId} {
+        allow read, write: if false;
+      }
+
+      match /requestOperations/{operationId} {
+        allow read, write: if false;
+      }
+
+      match /resourceOperations/{operationId} {
+        allow read, write: if false;
+      }
+
+      // Immutable predecessor claims prevent concurrent and stale version appends.
+      match /secureVaultFileLifecycle/{fileId} {
+        allow read, write: if false;
+      }
+
+      match /secureVaultVersionEdges/{fileId} {
+        allow read, write: if false;
+      }
+
+      // Opaque per-recipient file-key grants are accessible only through live API authorization.
+      match /vaultShares/{shareId} {
+        allow read, write: if false;
+      }
+
+      // Calibrated cold-chain device identities and signed telemetry batches are
+      // exclusively mediated by server APIs. Public keys, sequence cursors and
+      // excursion evidence must never be forged or enumerated by browser/mobile clients.
+      match /resourceColdChainSensors/{sensorId} {
+        allow read, write: if false;
+      }
+
+      match /resourceColdChainTelemetry/{eventId} {
+        allow read, write: if false;
+      }
+
+      match /resourceTransportLoggers/{loggerId} {
+        allow read, write: if false;
+      }
+
+      match /counters/resourceRequests {
+        allow read, write: if false;
+      }
+
+      // Resource Operations Alert Center. Reads and lifecycle mutations are
+      // server-mediated so the API can enforce active/history visibility,
+      // acknowledgement, snooze, resolve, audit and outbox policy atomically.
+      // Admin SDK callers bypass rules; no browser/mobile client may access the
+      // underlying records directly (resolved alerts contain operator metadata).
+      match /resourceAlerts/{alertId} {
+        allow read, write: if false;
+      }
+
+      // Transactional delivery outbox. It contains retry/lease/provider
+      // metadata and is consumed only by trusted workers (Admin SDK).
+      match /resourceNotificationOutbox/{eventId} {
+        allow read, write: if false;
+      }
+
+      // Exact EDXL-DE envelopes, gateway lease state and signed receipt
+      // evidence are security-sensitive server records. Browser/mobile clients
+      // use the authorized Resource Exchange API and never access this queue.
+      match /resourceExchangeOutbox/{jobId} {
+        allow read, write: if false;
+      }
+
+      // Durable Resource Operations alert → workflow trigger jobs. These
+      // contain lease state and sanitized alert snapshots and are consumed
+      // exclusively by the trusted scheduler/workflow runtime.
+      match /resourceWorkflowJobs/{jobId} {
+        allow read, write: if false;
+      }
+
+      // Personal Resource Operations subscriptions and recipient inbox rows
+      // are server-mediated. This prevents callers from subscribing another
+      // user, enumerating recipients, or reading a different user's delivery.
+      match /resourceAlertSubscriptions/{recipientUid} {
+        allow read, write: if false;
+      }
+
+      // Manager-owned duty/on-call routes contain recipient identifiers and
+      // schedules. They are exposed only through the authorized server API.
+      match /resourceAlertRoutes/{routeId} {
+        allow read, write: if false;
+      }
+
+      match /resourceAlertInbox/{entryId} {
+        allow read, write: if false;
+      }
+
+      // Provider attempts contain server-only delivery diagnostics and
+      // minimized per-device receipts. They are exposed only through the
+      // manager-authorized alert API.
+      match /resourceAlertWakeAttempts/{attemptId} {
+        allow read, write: if false;
       }
 
       // Append-only stock ledger explaining every quantity change on a supply.
@@ -1675,7 +2934,7 @@ service cloud.firestore {
       match /stockTransactions/{txId} {
         allow read: if isAgencyPanelCollection(panelCollection)
           && canReadAgencyPanelFromParent(panelCollection, panelId);
-        allow write: if false;
+        allow write: if !isDemoUser() && (false);
       }
     }
 
@@ -1704,14 +2963,16 @@ service cloud.firestore {
     // Safe to omit: array-contains matches only array members, so a map-valued panelPath can never
     // appear in the result set.
     match /{path=**}/signals/{signalId} {
-      allow list: if hasPanelReadAccess()
-        && currentUserAgencySlug() is string
-        && currentUserAgencySlug() in resource.data.panelPath;
+      allow list: if !isDemoUser()
+        && hasPanelReadAccess()
+        && currentUserPanelId() is string
+        && currentUserPanelId() in resource.data.panelPath;
     }
 
     match /contact/{document=**} {
-      allow create: if isValidContactSubmission();
-      allow read, update, delete: if hasDashboardAccess();
+      allow create: if !isDemoUser() && (isValidContactSubmission());
+      allow read: if !isDemoUser() && hasDashboardAccess();
+      allow delete, update: if !isDemoUser() && (hasDashboardAccess());
     }
   }
 }

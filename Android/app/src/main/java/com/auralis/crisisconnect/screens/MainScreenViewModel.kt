@@ -53,7 +53,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import com.auralis.crisisconnect.analytics.TelemetryConsent
+import com.google.firebase.crashlytics.FirebaseCrashlytics
 import kotlin.collections.LinkedHashMap
 
 private val TERMS_ACCEPTED_KEY = booleanPreferencesKey("terms_v2_accepted")
@@ -77,7 +77,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e(TAG, "Coroutine failed", throwable)
-        TelemetryConsent.recordException(throwable)
+        runCatching { FirebaseCrashlytics.getInstance().recordException(throwable) }
     }
 
     private val context = getApplication<Application>()
@@ -454,9 +454,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
         firestore.collection("users")
             .document(uid)
-            .set(mapOf("username" to userName), SetOptions.merge())
+            .set(mapOf("displayName" to userName, "name" to userName), SetOptions.merge())
             .addOnFailureListener { error ->
-                Log.e(TAG, "Failed to sync username", error)
+                Log.e(TAG, "Failed to sync display name", error)
             }
     }
 

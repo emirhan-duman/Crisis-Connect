@@ -1499,14 +1499,25 @@ open class GattMeshForegroundService : Service() {
             )
         }
 
+        val roleAdmission = profile.admission as? AdmissionPolicy.RequireVerifiedRole
         when (verificationResult) {
             is RoleProofVerificationResult.Success -> {
                 val verifiedRole = resolveVerifiedRole(verificationResult.proof)
-                if (verifiedRole == null) {
+                val normalizedRole = verifiedRole?.trim()?.lowercase(Locale.ROOT)
+                val roleAllowed = normalizedRole != null &&
+                    (roleAdmission == null || normalizedRole in roleAdmission.allowedRoles)
+                if (verifiedRole == null || !roleAllowed) {
+                    Log.w(
+                        TAG,
+                        "[$sourceAddress] Gatt mesh peer role not permitted by admission policy: role=${normalizedRole ?: "none"}"
+                    )
                     synchronized(lock) {
                         pendingPeerVerificationNonces.remove(sourceAddress)
                         pendingPeerVerificationRequestedAtMillis[sourceAddress] = 0L
                         peerVerificationByAddress.remove(sourceAddress)
+                    }
+                    if (roleAdmission?.dropUnverifiedPeers == true) {
+                        closeClientPeer(sourceAddress)
                     }
                     publishState()
                     return
@@ -1544,6 +1555,9 @@ open class GattMeshForegroundService : Service() {
                     pendingPeerVerificationNonces.remove(sourceAddress)
                     pendingPeerVerificationRequestedAtMillis[sourceAddress] = 0L
                     peerVerificationByAddress.remove(sourceAddress) != null
+                }
+                if (roleAdmission?.dropUnverifiedPeers == true) {
+                    closeClientPeer(sourceAddress)
                 }
                 if (changed) {
                     publishState()
@@ -5040,6 +5054,20 @@ open class GattMeshForegroundService : Service() {
             )
         } else {
             null
+        }
+        val roleAdmission = profile.admission as? AdmissionPolicy.RequireVerifiedRole
+        if (roleAdmission != null && packet.type == MeshPacketType.CHAT && roleAdmission.gateMessagesUntilVerified) {
+            val verifiedRole = originVerification?.role?.trim()?.lowercase(Locale.ROOT)
+            if (verifiedRole == null || verifiedRole !in roleAdmission.allowedRoles) {
+                Log.w(
+                    TAG,
+                    "[$sourceAddress] Dropped unverified authority chat packet id=${packet.id} role=${verifiedRole ?: "none"}"
+                )
+                if (roleAdmission.dropUnverifiedPeers && packet.hop == 0) {
+                    closeClientPeer(sourceAddress)
+                }
+                return false
+            }
         }
         if (!rememberMessageId(packet.id, packet.timestampMillis)) {
             if (packet.type == MeshPacketType.CHAT) {

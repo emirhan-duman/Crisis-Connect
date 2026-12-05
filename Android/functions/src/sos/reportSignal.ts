@@ -1,6 +1,7 @@
 import { onCall, HttpsError, CallableRequest } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue, Transaction } from "firebase-admin/firestore";
-import { requireUid } from "../certificates/callerRole";
+import * as crypto from "crypto";
+import { requireUid, isAnonymousCaller } from "../certificates/callerRole";
 
 /**
  * Victim-side SOS internet uplink.
@@ -34,6 +35,23 @@ const PANEL_SCHEMA_VERSION = 3;
 const AGENCY_PANELS_COLLECTION = "agencyPanels";
 const ROUTING_COLLECTION = "sosSignalRouting";
 const THROTTLE_COLLECTION = "sosReportThrottle";
+const ANON_IP_THROTTLE_COLLECTION = "sosAnonIpThrottle";
+const ANON_PANEL_THROTTLE_COLLECTION = "sosAnonPanelThrottle";
+const ANON_IP_WINDOW_MS = 10 * 60_000;
+const ANON_IP_MAX_NEW_SIGNALS = 3;
+const ANON_PANEL_WINDOW_MS = 60_000;
+const ANON_PANEL_MAX_NEW_SIGNALS = 20;
+
+function extractAnonymousIpHash(request: CallableRequest<unknown>): string | null {
+  const rawReq = request.rawRequest as
+    | { headers?: Record<string, string | string[] | undefined>; ip?: string }
+    | undefined;
+  const xff = rawReq?.headers?.["x-forwarded-for"];
+  const firstForwarded = Array.isArray(xff) ? xff[0] : xff?.split(",")[0];
+  const ip = (firstForwarded ?? rawReq?.ip ?? "").trim();
+  if (!ip) return null;
+  return crypto.createHash("sha256").update(`cc:sos-anon-ip:v1:${ip}`).digest("base64url");
+}
 
 interface AgencyRoute {
   /** Display name of the national disaster-management agency. */
@@ -294,16 +312,67 @@ export const reportSosSignal = onCall(
       await throttleRef.set({ lastReportAtMs: now, updatedAt: FieldValue.serverTimestamp() });
     }
 
-    const routingRef = db.doc(`${ROUTING_COLLECTION}/${signalId}`);
-    const routingConfig = await loadRoutingConfig(db);
+    const isAnonymous = isAnonymousCaller(request);
+    const anonIpHash = isAnonymous ? extractAnonymousIpHash(request) : null;
 
     const result = await db.runTransaction(async (tx: Transaction) => {
-      const routingSnap = await tx.get(routingRef);
+      const prepared = await prepareSosSignalReport(tx, uid, data, now, {
+        isAnonymous,
+        anonIpHash,
+      });
+      prepared.write();
+      return prepared.result;
+    });
+
+    return result;
+  }
+);
+
+export interface PrepareSosReportOptions {
+  isAnonymous?: boolean;
+  anonIpHash?: string | null;
+}
+
+/** Shared atomic projection used by phone reports and authenticated independent watch commands.
+ * The caller commits its receipt in the same transaction. No writes occur during preparation.
+ */
+export async function prepareSosSignalReport(
+  tx: Transaction,
+  uid: string,
+  data: Record<string, unknown>,
+  now: number,
+  options: PrepareSosReportOptions = {}
+) {
+    const db = getFirestore();
+    const signalId = normalizeSignalId(data.signalId);
+    if (!signalId) throw new HttpsError("invalid-argument", "Invalid SOS signal ID.");
+    const status = data.status === "resolved" ? "resolved" : "active";
+    const gps = status === "active" ? parseGps(data) : parseOptionalGps(data);
+    if (status === "active" && !gps) throw new HttpsError("invalid-argument", "An active SOS report requires a valid location.");
+    const batteryPercent = parseBatteryPercent(data.batteryPercent);
+    const countryIso = normalizeCountryIso(data.countryIso);
+    const routingRef = db.doc(`${ROUTING_COLLECTION}/${signalId}`);
+    const deviceRef = db.doc(`rescueDevices/${signalId}`);
+    const routingConfig = await loadRoutingConfig(db);
+      const [routingSnap, deviceSnap] = await Promise.all([
+        tx.get(routingRef),
+        tx.get(deviceRef),
+      ]);
       const routing = routingSnap.data();
+
+      // If this signalId is already bound to a registered rescue device, only its owner may report it.
+      const registeredDeviceOwner = deviceSnap.data()?.uid as string | undefined;
+      if (registeredDeviceOwner && registeredDeviceOwner !== uid) {
+        throw new HttpsError("permission-denied", "This SOS signal ID belongs to another registered device.");
+      }
 
       const ownerUid = routing?.victimUid as string | undefined;
       if (ownerUid && ownerUid !== uid) {
         throw new HttpsError("permission-denied", "This SOS signal belongs to another account.");
+      }
+      // Never allow an account to claim an unseen signal ID with a false "resolved" state.
+      if (!routingSnap.exists && status === "resolved") {
+        throw new HttpsError("failed-precondition", "Cannot resolve an SOS signal that does not exist.");
       }
 
       // Re-resolve on EVERY report instead of trusting the first answer forever. Pinning the first
@@ -350,10 +419,63 @@ export const reportSosSignal = onCall(
 
       const panelRef = db.collection(AGENCY_PANELS_COLLECTION).doc(panelId);
       const signalRef = panelRef.collection("signals").doc(signalId);
-      const signalSnap = await tx.get(signalRef);
+      const isNewAnonSignal = Boolean(options.isAnonymous && !routingSnap.exists);
+      const anonIpRef = isNewAnonSignal && options.anonIpHash
+        ? db.doc(`${ANON_IP_THROTTLE_COLLECTION}/${options.anonIpHash}`)
+        : null;
+      const anonPanelRef = isNewAnonSignal
+        ? db.doc(`${ANON_PANEL_THROTTLE_COLLECTION}/${panelId}`)
+        : null;
+
+      const [signalSnap, anonIpSnap, anonPanelSnap] = await Promise.all([
+        tx.get(signalRef),
+        anonIpRef ? tx.get(anonIpRef) : Promise.resolve(null),
+        anonPanelRef ? tx.get(anonPanelRef) : Promise.resolve(null),
+      ]);
+
+      const existingSignalOwner = signalSnap.data()?.victimUid as string | undefined;
+      if (existingSignalOwner && existingSignalOwner !== uid) {
+        throw new HttpsError("permission-denied", "This SOS signal belongs to another account.");
+      }
+
+      // Enforce cross-account anonymous intake limits so throwaway anonymous UIDs cannot flood
+      // agency panels while still allowing genuine first-time anonymous emergency SOS reports.
+      let nextAnonIpState: { windowStartMs: number; count: number } | null = null;
+      let nextAnonPanelState: { windowStartMs: number; count: number } | null = null;
+      if (isNewAnonSignal) {
+        if (anonIpSnap) {
+          const d = anonIpSnap.data() as { windowStartMs?: number; count?: number } | undefined;
+          const inWindow = typeof d?.windowStartMs === "number" && now - d.windowStartMs < ANON_IP_WINDOW_MS;
+          const count = inWindow && typeof d?.count === "number" ? d.count : 0;
+          if (count >= ANON_IP_MAX_NEW_SIGNALS) {
+            throw new HttpsError("resource-exhausted", "Too many anonymous SOS reports from this network.");
+          }
+          nextAnonIpState = { windowStartMs: inWindow ? (d!.windowStartMs as number) : now, count: count + 1 };
+        }
+        if (anonPanelSnap) {
+          const d = anonPanelSnap.data() as { windowStartMs?: number; count?: number } | undefined;
+          const inWindow = typeof d?.windowStartMs === "number" && now - d.windowStartMs < ANON_PANEL_WINDOW_MS;
+          const count = inWindow && typeof d?.count === "number" ? d.count : 0;
+          if (count >= ANON_PANEL_MAX_NEW_SIGNALS) {
+            throw new HttpsError("resource-exhausted", "Anonymous SOS intake limit reached for this panel; sign in to report.");
+          }
+          nextAnonPanelState = { windowStartMs: inWindow ? (d!.windowStartMs as number) : now, count: count + 1 };
+        }
+      }
+
       const firstSeenMillis =
         (signalSnap.data()?.firstSeenMillis as number | undefined) ?? now;
 
+
+    return {
+      result: { status, panelId, agency, cause } as ReportSosSignalResult,
+      write: () => {
+      if (anonIpRef && nextAnonIpState) {
+        tx.set(anonIpRef, { ...nextAnonIpState, updatedAt: FieldValue.serverTimestamp() });
+      }
+      if (anonPanelRef && nextAnonPanelState) {
+        tx.set(anonPanelRef, { ...nextAnonPanelState, updatedAt: FieldValue.serverTimestamp() });
+      }
       if (!routingSnap.exists) {
         tx.set(routingRef, {
           signalId,
@@ -449,12 +571,11 @@ export const reportSosSignal = onCall(
       }
       tx.set(signalRef, signalData, { merge: true });
 
-      return { status, panelId, agency, cause } as ReportSosSignalResult;
-    });
 
-    return result;
-  }
-);
+
+      }
+    };
+}
 
 function normalizeSignalId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;

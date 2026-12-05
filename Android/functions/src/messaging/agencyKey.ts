@@ -1,7 +1,8 @@
 import { onCall, HttpsError, CallableRequest } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
-import { requireUid, resolveCallerRoleKey } from "../certificates/callerRole";
+import { requireUid, resolveVerifiedCallerContext } from "../certificates/callerRole";
+import { normalizeAgencyPanelId } from "./agencyMembership";
 
 /**
  * Per-agency shared symmetric key for the dashboard's agency-internal E2E messaging.
@@ -10,52 +11,36 @@ import { requireUid, resolveCallerRoleKey } from "../certificates/callerRole";
  * that agency ever receive it, so agency messages stored (encrypted) in Firestore can be read by the
  * agency's own authorities + field teams and by no one else — the server never sees plaintext.
  *
- * Membership: the caller must be an admin/authority/fieldteam whose own agencySlug matches the
- * requested one, or a platform admin. The key is generated lazily (random 256-bit) and persisted to
- * `agencyMessagingKeys/{agencySlug}` (Admin-SDK only; clients are denied direct read in rules), so
- * every member of the same agency derives the same key.
+ * Membership: the caller must be an active, verified admin/authority/fieldteam whose own agencySlug
+ * matches the requested one, or a platform admin. The key is generated lazily (random 256-bit) and
+ * persisted to `agencyMessagingKeys/{agencySlug}` (Admin-SDK only; clients are denied direct read in
+ * rules), so every member of the same agency derives the same key.
  */
 const GROUP_KEY_BYTES = 32;
 const DEFAULT_KEY_ID = "agency-v1";
 const ELIGIBLE_ROLES = new Set(["admin", "authority", "fieldteam"]);
-
-function normalizeSlug(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  // Lower-case so a caller's stored agencySlug ("AFAD") matches the panel id ("afad") the client
-  // sends, and so all members of an agency derive the same key doc regardless of casing.
-  const trimmed = value.trim().toLowerCase().replace(/\//g, "-");
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function readFlag(value: unknown): boolean {
-  return value === true || value === 1
-    || (typeof value === "string" && ["true", "1", "yes", "on", "enabled"].includes(value.trim().toLowerCase()));
-}
 
 export const issueAgencyMessagingKey = onCall(
   { enforceAppCheck: true },
   async (request: CallableRequest<unknown>) => {
     try {
     const uid = requireUid(request);
-    const role = await resolveCallerRoleKey(request, uid);
-    if (!ELIGIBLE_ROLES.has(role)) {
+    const caller = await resolveVerifiedCallerContext(request, uid, { requireVerified: false });
+    if (!ELIGIBLE_ROLES.has(caller.role)) {
       throw new HttpsError("permission-denied", "Only agency members may fetch the agency messaging key.");
+    }
+    if (caller.role !== "authority" && !caller.verified && !caller.isPlatformAdmin) {
+      throw new HttpsError("permission-denied", "Account must be verified to fetch the agency messaging key.");
     }
 
     const data = (request.data ?? {}) as Record<string, unknown>;
-    const requestedSlug = normalizeSlug(data.agencySlug);
+    const requestedSlug = normalizeAgencyPanelId(data.agencySlug);
     if (!requestedSlug) {
       throw new HttpsError("invalid-argument", "agencySlug is required.");
     }
 
     const db = getFirestore();
-    const userDoc = (await db.doc(`users/${uid}`).get()).data() ?? {};
-    const callerSlug = normalizeSlug(userDoc.agencySlug) ?? normalizeSlug(userDoc.agencyKey);
-    const isPlatformAdmin = readFlag(userDoc.platformAdmin)
-      || readFlag(userDoc.globalDashboardAccess)
-      || readFlag(userDoc.superAdmin);
-
-    if (!isPlatformAdmin && (!callerSlug || callerSlug !== requestedSlug)) {
+    if (!caller.isPlatformAdmin && (!caller.agencySlug || caller.agencySlug !== requestedSlug)) {
       throw new HttpsError("permission-denied", "Not a member of that agency.");
     }
 

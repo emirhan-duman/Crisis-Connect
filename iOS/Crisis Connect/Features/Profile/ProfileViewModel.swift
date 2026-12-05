@@ -1528,9 +1528,12 @@ final class ProfileViewModel: ObservableObject {
         let uid = user.uid
         Task { @MainActor [weak self] in
             do {
+                let isHandle = trimmed.range(of: "^[A-Za-z0-9._-]{1,64}$", options: .regularExpression) != nil
+                if isHandle {
+                    _ = try await self?.functions.httpsCallable("claimUsername").call(["username": trimmed])
+                }
                 try await self?.firestore.collection("users").document(uid)
                     .setDataAsync([
-                        "username": trimmed,
                         "name": trimmed,
                         "displayName": trimmed,
                         "updatedAt": FieldValue.serverTimestamp()

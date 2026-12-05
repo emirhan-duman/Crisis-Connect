@@ -17,9 +17,10 @@ enum QrContactIntroduction {
             if let pinned = existing.peerUid, !pinned.isEmpty, pinned != sender { return nil }
             if let pinned = existing.peerPublicKey, !pinned.isEmpty, pinned != publicKey { return nil }
         }
-        // A new live QR must never rebind an unrelated old BLE identity by session-code collision.
+        // A new live QR must never rebind an unrelated old contact (even one with no stored key)
+        // by session-code collision. Existing contacts may only be healed with their own paired key.
         let pairedKey = existing.flatMap { $0.offlineKeyVersion >= 2 && !$0.aesKeyBase64.isEmpty ? $0.aesKeyBase64 : nil }
-        let candidateKey = pairedKey ?? activeQrKeyBase64
+        let candidateKey = existing != nil ? pairedKey : activeQrKeyBase64
         let key = candidateKey.flatMap { Data(base64Encoded: $0) }
         let proven = key.map { $0.count == 32 && ContactIdentityBinding.verify(
             proof: proof, key: SymmetricKey(data: $0), uid: sender, sessionCode: code, publicKey: publicKey
@@ -27,15 +28,10 @@ enum QrContactIntroduction {
         if !proven {
             return existing.flatMap { $0.peerUid == sender && $0.peerPublicKey == publicKey ? $0 : nil }
         }
-        let resolvedAesKey = candidateKey ?? ""
         if var existing {
             existing.peerUid = sender
             existing.peerPublicKey = publicKey
             if existing.remoteSessionCode?.isEmpty != false { existing.remoteSessionCode = code }
-            if existing.aesKeyBase64.isEmpty && !resolvedAesKey.isEmpty {
-                existing.aesKeyBase64 = resolvedAesKey
-                existing.offlineKeyVersion = 2
-            }
             return existing
         }
         let suppliedName = (payload?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -43,7 +39,7 @@ enum QrContactIntroduction {
             id: BroadcastSessionId.fromRawIdentifier(sender),
             name: suppliedName.isEmpty ? fallbackName : String(suppliedName.prefix(120)),
             broadcastId: "", sessionCode: InternetConversation.pairId(sender, owner),
-            remoteSessionCode: code, aesKeyBase64: resolvedAesKey, offlineKeyVersion: resolvedAesKey.isEmpty ? 1 : 2,
+            remoteSessionCode: code, aesKeyBase64: "", offlineKeyVersion: 1,
             preferredTransport: .legacyBroadcast, peerUid: sender, peerPublicKey: publicKey,
             peerPhotoUrl: knownPeerPhotoURL, peerIsChild: knownPeerIsChild,
             createdAt: now, lastUpdated: now

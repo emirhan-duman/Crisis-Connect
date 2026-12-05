@@ -70,7 +70,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import com.auralis.crisisconnect.analytics.TelemetryConsent
+import com.google.firebase.crashlytics.FirebaseCrashlytics
 
 /**
  * UI state of the profile screen.
@@ -132,7 +132,7 @@ class ProfileViewModel(
     private val functions: FirebaseFunctions = FirebaseFunctions.getInstance(FUNCTIONS_REGION)
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e(TAG, "Coroutine failed", throwable)
-        TelemetryConsent.recordException(throwable)
+        runCatching { FirebaseCrashlytics.getInstance().recordException(throwable) }
     }
 
     private val _uiState = MutableStateFlow(
@@ -504,32 +504,48 @@ class ProfileViewModel(
 
         _uiState.update { it.copy(isLoading = true) }
 
-        firestore.collection("users").document(uid)
-            .set(
-                mapOf(
-                    "username" to trimmedName,
-                    "name" to trimmedName,
-                    "displayName" to trimmedName,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            )
-            .addOnSuccessListener {
-                auth.currentUser?.updateProfile(
-                    UserProfileChangeRequest.Builder().setDisplayName(trimmedName).build()
+        val updateDisplayFields: () -> Unit = {
+            firestore.collection("users").document(uid)
+                .set(
+                    mapOf(
+                        "name" to trimmedName,
+                        "displayName" to trimmedName,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
                 )
-                _uiState.update { state ->
-                    state.copy(username = trimmedName, isLoading = false)
+                .addOnSuccessListener {
+                    auth.currentUser?.updateProfile(
+                        UserProfileChangeRequest.Builder().setDisplayName(trimmedName).build()
+                    )
+                    _uiState.update { state ->
+                        state.copy(username = trimmedName, isLoading = false)
+                    }
+                    enqueueMobileProfileSync(platform = "profile_update")
+                    notifyMessage(appContext.getString(R.string.profile_username_update_success))
+                    onResult(true)
                 }
-                enqueueMobileProfileSync(platform = "profile_update")
-                notifyMessage(appContext.getString(R.string.profile_username_update_success))
-                onResult(true)
-            }
-            .addOnFailureListener {
-                _uiState.update { it.copy(isLoading = false) }
-                notifyMessage(appContext.getString(R.string.profile_username_update_error))
-                onResult(false)
-            }
+                .addOnFailureListener {
+                    _uiState.update { it.copy(isLoading = false) }
+                    notifyMessage(appContext.getString(R.string.profile_username_update_error))
+                    onResult(false)
+                }
+        }
+
+        val isHandle = Regex("^[A-Za-z0-9._-]{1,64}$").matches(trimmedName)
+        if (isHandle) {
+            functions.getHttpsCallable("claimUsername")
+                .call(mapOf("username" to trimmedName))
+                .addOnSuccessListener { updateDisplayFields() }
+                .addOnFailureListener { error ->
+                    Log.e(TAG, "Failed to reserve username", error)
+                    _uiState.update { it.copy(isLoading = false) }
+                    notifyMessage(appContext.getString(R.string.profile_username_update_error))
+                    onResult(false)
+                }
+        } else {
+            updateDisplayFields()
+        }
     }
 
     internal val secondFactorSignIn = ProfileSecondFactorSignIn(auth) {
@@ -688,7 +704,7 @@ class ProfileViewModel(
             val error = serverWipe.exceptionOrNull()
             if (error != null) {
                 Log.e(TAG, "Account deletion failed", error)
-                TelemetryConsent.recordException(error)
+                runCatching { FirebaseCrashlytics.getInstance().recordException(error) }
                 _uiState.update { it.copy(isDeletingAccount = false) }
                 notifyMessage(
                     if (FirebaseAppCheckFailures.isLikelyAppCheckFailure(error)) {
@@ -1751,10 +1767,11 @@ class ProfileViewModel(
                 "platform" to platform,
                 "lastLinked" to FieldValue.serverTimestamp()
             )
-            // A blank display name must not blank the cloud username — it may have been set on
-            // the web panel or iOS; explicit renames go through updateUsername() instead.
+            // A blank display name must not blank the cloud display name. Server-reserved handles
+            // are managed exclusively via claimUsername (direct client writes to username are locked).
             if (resolvedDisplayName.isNotBlank()) {
-                userData["username"] = resolvedDisplayName
+                userData["displayName"] = resolvedDisplayName
+                userData["name"] = resolvedDisplayName
             }
             if (resolvedEmail.isNotBlank()) {
                 userData["email"] = resolvedEmail

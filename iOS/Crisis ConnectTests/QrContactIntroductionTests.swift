@@ -75,6 +75,12 @@ final class QrContactIntroductionTests: XCTestCase {
     func testLiveQrCannotRebindAnUnrelatedOlderBleContactBySessionCode() {
         XCTAssertNil(accept(existing: ble(key: Data(repeating: 0, count: 32).base64EncodedString())))
     }
+    func testLiveQrCannotHijackOlderContactWithNoStoredOfflineKey() {
+        let keyless = ContactRecord(id: UUID(), name: "Older Contact", broadcastId: "", sessionCode: "legacy:old",
+            remoteSessionCode: "SCAN01", aesKeyBase64: "", offlineKeyVersion: 1,
+            preferredTransport: .legacyBroadcast, createdAt: Date(), lastUpdated: Date())
+        XCTAssertNil(accept(existing: keyless))
+    }
     func testSelfIntroductionIsRejected() { XCTAssertNil(accept(sender: "display-owner")) }
     func testMissingNameUsesFallback() {
         var unnamed = payload; unnamed["name"] = " "

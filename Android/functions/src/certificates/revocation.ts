@@ -2,10 +2,11 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import {
   requireUid,
-  resolveCallerRoleKey,
+  resolveVerifiedCallerContext,
   MANAGER_ROLE_KEYS,
   CERT_ELIGIBLE_ROLE_KEYS,
 } from "./callerRole";
+import { normalizeAgencyPanelId, resolveAgencyMessagingPanelId } from "../messaging/agencyMembership";
 
 const MAX_REASON_LEN = 280;
 
@@ -59,15 +60,39 @@ export const revokeRoleCertificate = onCall(
   { enforceAppCheck: true },
   async (request) => {
     const callerUid = requireUid(request);
-    const callerRole = await resolveCallerRoleKey(request, callerUid);
+    const caller = await resolveVerifiedCallerContext(request, callerUid, { requireVerified: false });
     const input = validateInput(
       request.data as RawRevokeInput | undefined,
       callerUid,
-      callerRole
+      caller.role
     );
     const db = getFirestore();
     const certId = `cert_${input.targetUid}`;
     const ref = db.doc(`certificates/${certId}`);
+
+    if (input.isAdminAction && !caller.isPlatformAdmin) {
+      if (!caller.agencySlug) {
+        throw new HttpsError(
+          "permission-denied",
+          "Caller has no assigned agency scope."
+        );
+      }
+      const [certSnap, targetUserSnap] = await Promise.all([
+        ref.get(),
+        db.doc(`users/${input.targetUid}`).get(),
+      ]);
+      const certSlug = normalizeAgencyPanelId(certSnap.data()?.agencySlug);
+      const userSlug = targetUserSnap.exists
+        ? resolveAgencyMessagingPanelId(targetUserSnap.data() as Record<string, unknown>)
+        : null;
+      const targetAgencySlug = certSlug ?? userSlug;
+      if (!targetAgencySlug || targetAgencySlug !== caller.agencySlug) {
+        throw new HttpsError(
+          "permission-denied",
+          "Cannot revoke certificates belonging to another agency."
+        );
+      }
+    }
 
     let revokedNow = false;
     let priorDeviceId: string | null = null;

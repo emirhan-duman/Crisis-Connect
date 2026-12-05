@@ -1,5 +1,7 @@
 import { CallableRequest, HttpsError } from "firebase-functions/v2/https";
-import { getFirestore } from "firebase-admin/firestore";
+import { getFirestore, Firestore } from "firebase-admin/firestore";
+import { getAuth } from "firebase-admin/auth";
+import { resolveAgencyMessagingPanelId } from "../messaging/agencyMembership";
 
 /**
  * True when the caller signed in anonymously (no real account). Anonymous callers are allowed to
@@ -52,6 +54,9 @@ export function requireUid(request: CallableRequest<unknown>): string {
   if (!uid) {
     throw new HttpsError("failed-precondition", "Authenticated user ID missing.");
   }
+  if (uid === "8blrCEoszTWBVWb3lA1TnbSn7aJ3") {
+    throw new HttpsError("permission-denied", "Demo accounts are read-only.");
+  }
   return uid;
 }
 
@@ -79,7 +84,8 @@ export function normalizeRoleKey(role: unknown): string {
  */
 export async function resolveCallerRoleKey(
   request: CallableRequest<unknown>,
-  uid: string
+  uid: string,
+  database: Firestore = getFirestore()
 ): Promise<string> {
   const tokenRole = (request.auth?.token as Record<string, unknown> | undefined)?.role;
   const fromToken = normalizeRoleKey(tokenRole);
@@ -87,7 +93,7 @@ export async function resolveCallerRoleKey(
     return fromToken;
   }
   try {
-    const snap = await getFirestore().doc(`users/${uid}`).get();
+    const snap = await database.doc(`users/${uid}`).get();
     const data = snap.data() as { role?: unknown } | undefined;
     return normalizeRoleKey(data?.role);
   } catch (error) {
@@ -101,3 +107,86 @@ export const MANAGER_ROLE_KEYS = new Set(["admin", "authority"]);
 
 /** Roles eligible to hold a rescue role certificate (request challenge / issuance). */
 export const CERT_ELIGIBLE_ROLE_KEYS = new Set(["admin", "fieldteam"]);
+
+function readTruthyFlag(value: unknown): boolean {
+  return (
+    value === true ||
+    value === 1 ||
+    (typeof value === "string" &&
+      ["true", "1", "yes", "on", "enabled"].includes(value.trim().toLowerCase()))
+  );
+}
+
+function isAccountDisabledInProfile(data: Record<string, unknown>): boolean {
+  if (readTruthyFlag(data.disabled) || readTruthyFlag(data.removed)) {
+    return true;
+  }
+  const status = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+  return status === "disabled" || status === "removed" || status === "suspended";
+}
+
+export interface VerifiedCallerContext {
+  role: string;
+  agencySlug: string | null;
+  isPlatformAdmin: boolean;
+  verified: boolean;
+}
+
+/**
+ * Resolves the caller's role and agency from live Firebase Auth + Firestore state so a disabled,
+ * removed, demoted, or unverified account cannot continue obtaining keys or certificates using a
+ * still-unexpired ID token.
+ */
+export async function resolveVerifiedCallerContext(
+  request: CallableRequest<unknown>,
+  uid: string,
+  options: { requireVerified?: boolean } = {},
+  database: Firestore = getFirestore()
+): Promise<VerifiedCallerContext> {
+  // 1. Check live Firebase Auth disabled state (catches accounts disabled after token issuance).
+  try {
+    const authUser = await getAuth().getUser(uid);
+    if (authUser.disabled) {
+      throw new HttpsError("permission-denied", "Account is disabled.");
+    }
+  } catch (error) {
+    if (error instanceof HttpsError) throw error;
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code === "auth/user-not-found") {
+      throw new HttpsError("permission-denied", "Account no longer exists.");
+    }
+    throw new HttpsError("unavailable", "Unable to verify account status.");
+  }
+
+  // 2. Read authoritative Firestore profile so role revocation/demotion takes effect immediately.
+  const snap = await database.doc(`users/${uid}`).get();
+  if (!snap.exists) {
+    throw new HttpsError("permission-denied", "User profile not found.");
+  }
+  const data = (snap.data() ?? {}) as Record<string, unknown>;
+  if (isAccountDisabledInProfile(data)) {
+    throw new HttpsError("permission-denied", "Account is disabled or removed.");
+  }
+
+  const verified = readTruthyFlag(data.verified);
+  const isPlatformAdmin =
+    readTruthyFlag(data.platformAdmin) ||
+    readTruthyFlag(data.globalDashboardAccess) ||
+    readTruthyFlag(data.superAdmin);
+
+  const profileRole = normalizeRoleKey(data.role);
+  const tokenRole = normalizeRoleKey(
+    (request.auth?.token as Record<string, unknown> | undefined)?.role
+  );
+  const role = profileRole || tokenRole;
+
+  if (options.requireVerified && !verified) {
+    throw new HttpsError(
+      "permission-denied",
+      "Account must be verified before issuing keys or certificates."
+    );
+  }
+
+  const agencySlug = resolveAgencyMessagingPanelId(data);
+  return { role, agencySlug, isPlatformAdmin, verified };
+}

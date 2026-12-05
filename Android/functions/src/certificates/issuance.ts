@@ -16,11 +16,7 @@ import {
   AppleAttestationVerificationError,
   verifyAppleAttestation,
 } from "../attestation/apple/verifyAttestation";
-import { requireUid, resolveCallerRoleKey } from "./callerRole";
-import {
-  loadAttestationExceptionPolicy,
-  resolveAttestationException,
-} from "./attestationExceptionPolicy";
+import { requireUid, resolveVerifiedCallerContext } from "./callerRole";
 
 const masterPrivateKeySecret = defineSecret("MASTER_PRIVATE_KEY_PEM");
 
@@ -53,19 +49,36 @@ const ACCEPTED_SECURITY_LEVELS: SecurityLevel[] = [
 ];
 const INTEGRITY_MAX_AGE_MS = 5 * 60 * 1000;
 
-// TESTER allowlist: explicitly configured UIDs may provision from a debug/sideloaded build whose Play Integrity
+function parseUidAllowlist(value: string | undefined, fallback: string): ReadonlySet<string> {
+  return new Set(
+    (value ?? fallback)
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0)
+  );
+}
+
+// TESTER allowlist: these UIDs may provision from a debug/sideloaded build whose Play Integrity
 // `appRecognitionVerdict` is UNRECOGNIZED_VERSION. Only the Play-recognition check is relaxed —
 // device-integrity verdicts, the nonce, the package name, and the full hardware key-attestation
-// chain are STILL enforced, and the role still comes from Firestore users/{uid}.role.
+// chain are STILL enforced, and the role still comes from Firestore users/{uid}.role. Lets the
+// developer iterate on a real device without a Play release each time. emirhanduman2009@gmail.com.
+const TESTER_UIDS = parseUidAllowlist(
+  process.env.CC_TESTER_UIDS,
+  "x23DVPQVj2UQlGQTlxDhi4GXR1h2"
+);
 
-// DEMO allowlist: explicitly configured UIDs bypass the ENTIRE device-attestation chain (Play Integrity + device
+// DEMO allowlist: these UIDs bypass the ENTIRE device-attestation chain (Play Integrity + device
 // integrity + hardware key attestation / Apple App Attest), so the account can obtain a certificate
 // on ANY device — including emulators and unlocked/rooted test devices. The client-supplied public
 // key is trusted as-is; the role still comes from Firestore users/{uid}.role.
 // ⚠ SECURITY: anyone who can sign in as a demo account can obtain its rescue role on any device.
-// Keep its password strong, prefer a non-admin role, and leave CC_DEMO_UIDS unset in production.
-// Both allowlists are empty by default and must be configured explicitly by deployment operators.
-const ATTESTATION_EXCEPTION_POLICY = loadAttestationExceptionPolicy();
+// Keep its password strong, prefer a non-admin role, and DISABLE for production by setting
+// CC_DEMO_UIDS="". demo@crisisconnect.network.
+const DEMO_UIDS = parseUidAllowlist(
+  process.env.CC_DEMO_UIDS,
+  "8blrCEoszTWBVWb3lA1TnbSn7aJ3"
+);
 
 const DEMO_ATTESTATION_OUTCOME_LABEL = "Demo";
 const DEMO_INTEGRITY_VERDICT = "DEMO_BYPASS";
@@ -130,18 +143,16 @@ function resolveSignerPrivateKey(): string {
 
 async function assertAuthed(
   request: CallableRequest<unknown>
-): Promise<{ uid: string; role: RescueRole }> {
+): Promise<{ uid: string; role: RescueRole; agencySlug: string | null }> {
   const uid = requireUid(request);
-  // Role is resolved from Firestore users/{uid}.role (with custom-claim preference);
-  // resolveCallerRoleKey normalises "field-team"/"field_team" -> "fieldteam".
-  const role = await resolveCallerRoleKey(request, uid);
-  if (role !== "admin" && role !== "fieldteam") {
+  const caller = await resolveVerifiedCallerContext(request, uid, { requireVerified: true });
+  if (caller.role !== "admin" && caller.role !== "fieldteam") {
     throw new HttpsError(
       "permission-denied",
-      "Only admin or fieldteam devices may request certificates."
+      "Only verified admin or fieldteam devices may request certificates."
     );
   }
-  return { uid, role: role as RescueRole };
+  return { uid, role: caller.role as RescueRole, agencySlug: caller.agencySlug };
 }
 
 /**
@@ -479,6 +490,7 @@ async function writeCertificateDoc(args: {
   attestationSecurityLevel: string;
   integrityVerdicts: string[];
   agency: string;
+  agencySlug: string | null;
   deviceBrand: string | null;
   deviceModel: string | null;
 }): Promise<void> {
@@ -490,6 +502,7 @@ async function writeCertificateDoc(args: {
     deviceId: args.deviceId,
     role: args.role,
     agency: args.agency,
+    agencySlug: args.agencySlug,
     publicKeyBase64: args.publicKeyBase64,
     signatureBase64: args.signatureBase64,
     issuedAtMs: args.issuedAtMs,
@@ -556,8 +569,7 @@ async function runAndroidAttestation(
   input: ValidatedAndroidInput,
   uid: string
 ): Promise<PlatformAttestationOutcome> {
-  const exception = resolveAttestationException(ATTESTATION_EXCEPTION_POLICY, uid);
-  if (exception === "demo") {
+  if (DEMO_UIDS.has(uid)) {
     console.warn(
       `[issueRoleCertificate] DEMO uid=${uid} deviceId=${input.deviceId} — bypassing ALL Android ` +
         "attestation (Play Integrity + device integrity + key attestation). Demo/test only."
@@ -568,7 +580,7 @@ async function runAndroidAttestation(
       integrityVerdicts: [DEMO_INTEGRITY_VERDICT],
     };
   }
-  const isTester = exception === "tester";
+  const isTester = TESTER_UIDS.has(uid);
   if (isTester) {
     console.warn(
       `[issueRoleCertificate] tester uid=${uid} — relaxing Play-recognition only ` +
@@ -652,7 +664,7 @@ async function runIosAttestation(
   input: ValidatedIosInput,
   uid: string
 ): Promise<PlatformAttestationOutcome> {
-  if (resolveAttestationException(ATTESTATION_EXCEPTION_POLICY, uid) === "demo") {
+  if (DEMO_UIDS.has(uid)) {
     console.warn(
       `[issueRoleCertificate] DEMO uid=${uid} deviceId=${input.deviceId} — bypassing ALL iOS ` +
         "attestation (Apple App Attest). Demo/test only."
@@ -710,7 +722,7 @@ export const issueRoleCertificate = onCall(
     enforceAppCheck: true,
   },
   async (request) => {
-    const { uid, role } = await assertAuthed(request);
+    const { uid, role, agencySlug } = await assertAuthed(request);
     const rawInput = request.data as RawIssueInput | undefined;
     const input = validateInput(rawInput);
     const deviceBrand = sanitizeDeviceLabel(rawInput?.deviceBrand);
@@ -752,6 +764,7 @@ export const issueRoleCertificate = onCall(
       attestationSecurityLevel: outcome.attestationSecurityLevel,
       integrityVerdicts: outcome.integrityVerdicts,
       agency,
+      agencySlug,
       deviceBrand,
       deviceModel,
     });

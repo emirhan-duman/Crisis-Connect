@@ -1,7 +1,7 @@
 import { onCall, HttpsError, CallableRequest } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
-import { requireUid, resolveCallerRoleKey, CERT_ELIGIBLE_ROLE_KEYS } from "./callerRole";
+import { requireUid, resolveVerifiedCallerContext, CERT_ELIGIBLE_ROLE_KEYS } from "./callerRole";
 
 const GROUP_KEY_BYTES = 32;
 const CURRENT_KEY_DOC = "authorityMeshKeys/current";
@@ -9,11 +9,11 @@ const DEFAULT_KEY_ID = "authority-v1";
 
 async function assertAuthorityEligible(request: CallableRequest<unknown>): Promise<string> {
   const uid = requireUid(request);
-  const role = await resolveCallerRoleKey(request, uid);
-  if (!CERT_ELIGIBLE_ROLE_KEYS.has(role)) {
+  const caller = await resolveVerifiedCallerContext(request, uid, { requireVerified: true });
+  if (!CERT_ELIGIBLE_ROLE_KEYS.has(caller.role)) {
     throw new HttpsError(
       "permission-denied",
-      "Only admin or fieldteam roles may fetch the authority mesh key."
+      "Only verified admin or fieldteam roles may fetch the authority mesh key."
     );
   }
   return uid;
@@ -28,8 +28,8 @@ async function assertAuthorityEligible(request: CallableRequest<unknown>): Promi
  * pass the role check and never receive it. The doc is only ever read/written via the Admin SDK
  * here (clients are denied direct read access in firestore.rules).
  *
- * Rotation (deferred): write a new doc with a bumped keyId and have clients accept both for a grace
- * window. For now keyId is fixed at "authority-v1" to match the mesh payload keyId.
+ * Compatibility endpoint for already shipped apps. New apps call issueAuthorityMeshKeyV2 only.
+ * Keep this key and its document independent from the secure protocol throughout staged rollout.
  */
 export const issueAuthorityMeshKey = onCall(
   { enforceAppCheck: true },

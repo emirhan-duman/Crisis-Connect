@@ -382,8 +382,14 @@ private final class LiveContactOnboardingPersistence: ContactOnboardingPersistin
 
         // Reuse an existing thread if we already have this peer (added via the directory or
         // auto-created from an incoming message) so re-scanning its QR heals that contact instead of
-        // forking a second thread. Mirrors Android saveInternetContactFromQr's getContactByPeerUid reuse.
+        // forking a second thread. Never overwrite a pinned identity with a different public key,
+        // and never persist an unverified offline AES key on an internet-only contact.
         let existingByPeerUid = contactStore.contactForPeerUid(peerUid)
+        if let existing = existingByPeerUid,
+           let pinnedKey = existing.peerPublicKey, !pinnedKey.isEmpty, pinnedKey != peerKey {
+            MessagingDiagLog.log("qr add: rejected internet contact update due to pinned key mismatch for peer=\(peerUid.prefix(8))")
+            return nil
+        }
         // No BLE handshake happened, so there is no verified device id/address — key the contact by
         // the existing thread's session code when we found one, else by its remote session code
         // (always present in a QR), else by the peer uid. peerUid + peerPublicKey make it
@@ -394,14 +400,14 @@ private final class LiveContactOnboardingPersistence: ContactOnboardingPersistin
         let record = contactStore.upsertBleContact(
             name: resolvedName,
             sessionCode: canonicalSessionCode,
-            aesKeyBase64: key,
-            offlineKeyVersion: 1,
-            isVerified: false,
+            aesKeyBase64: existingByPeerUid?.aesKeyBase64 ?? "",
+            offlineKeyVersion: existingByPeerUid?.offlineKeyVersion ?? 1,
+            isVerified: existingByPeerUid?.isVerified ?? false,
             remoteSessionCode: remoteSessionCode.nilIfEmpty,
             remotePlatform: ContactRemotePlatform.normalize(payload.platform),
             bleShareId: payload.shareId,
-            lastKnownBleAddress: nil,
-            remoteDeviceId: nil,
+            lastKnownBleAddress: existingByPeerUid?.lastKnownBleAddress,
+            remoteDeviceId: existingByPeerUid?.remoteDeviceId,
             peerUid: peerUid,
             peerPublicKey: peerKey,
             analyticsSource: "qr_internet"
