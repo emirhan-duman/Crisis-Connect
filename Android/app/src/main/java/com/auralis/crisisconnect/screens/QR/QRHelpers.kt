@@ -43,6 +43,7 @@ import com.auralis.crisisconnect.data.PREFERRED_TRANSPORT_RFCOMM
 import com.auralis.crisisconnect.data.REMOTE_PLATFORM_IOS
 import com.auralis.crisisconnect.data.REMOTE_PLATFORM_UNKNOWN
 import com.auralis.crisisconnect.data.normalizeRemotePlatform
+import com.auralis.crisisconnect.data.restoreContactAfterFailedHandshake
 import com.auralis.crisisconnect.data.saveBleContactAndMigrateLegacySession
 import com.auralis.crisisconnect.data.saveContact
 import com.auralis.crisisconnect.data.updateContactName
@@ -1202,13 +1203,11 @@ fun connectUsingQr(
             return@launch
         }
 
-        val baseName = overrideName?.takeIf { it.isNotBlank() }
-            ?: data.name?.takeIf { it.isNotBlank() }
         val storedContact = withContext(Dispatchers.IO) {
             findStoredContactForQr(
                 context = context,
                 data = data,
-                expectedName = baseName
+                expectedName = null
             )
         }
         val originalSessionContact = withContext(Dispatchers.IO) {
@@ -1217,7 +1216,7 @@ fun connectUsingQr(
         suspend fun restoreOriginalClassicContact() {
             withContext(Dispatchers.IO) {
                 if (originalSessionContact != null) {
-                    saveContact(context, originalSessionContact)
+                    restoreContactAfterFailedHandshake(context, originalSessionContact)
                 } else {
                     deleteContact(context, data.sessionCode)
                 }
@@ -1230,22 +1229,32 @@ fun connectUsingQr(
         )
         val existingContact = storedContact
         if (existingContact != null && existingContact.sessionCode.isNotBlank()) {
-            // Stamp the peer's internet identity onto the already-registered contact. Re-scanning an
-            // existing contact is exactly how a user enables internet messaging on it, so we must NOT
-            // early-return without saving peerUid/peerPublicKey (the previous bug: it did, leaving
-            // supportsInternet=false so the chat could never fall back to the internet).
             val peerUid = data.peerUid?.trim().orEmpty()
             val peerKey = data.peerPublicKey?.trim().orEmpty()
-            if (peerUid.isNotEmpty() && peerKey.isNotEmpty() &&
-                (existingContact.peerUid != peerUid || existingContact.peerPublicKey != peerKey)
-            ) {
-                withContext(Dispatchers.IO) {
-                    saveContact(
-                        context,
-                        existingContact.copy(peerUid = peerUid, peerPublicKey = peerKey)
-                    )
+            if (peerUid.isNotEmpty() && peerKey.isNotEmpty()) {
+                val myUid = FirebaseAuth.getInstance().currentUser?.uid?.trim().orEmpty()
+                val resolved = com.auralis.crisisconnect.messaging.QrContactIntroduction.resolveInternetFallback(
+                    owner = myUid,
+                    peerUid = peerUid,
+                    peerPublicKey = peerKey,
+                    scannedQrKey = data.aesKey,
+                    fallbackSessionCode = data.sessionCode,
+                    name = null,
+                    fallbackName = existingContact.name,
+                    peerIsChild = data.peerIsChild,
+                    existing = existingContact,
+                )
+                if (resolved == null) {
+                    Log.w("QRHelpers", "Rejected QR scan that attempted to rebind existing contact ${existingContact.sessionCode}")
+                    onResult(QrConnectResult.Failure(DeviceError.HANDSHAKE_FAILED))
+                    return@launch
                 }
-                Log.d("QRHelpers", "Stamped internet identity onto existing contact ${existingContact.sessionCode}")
+                if (existingContact.peerUid != resolved.peerUid || existingContact.peerPublicKey != resolved.peerPublicKey) {
+                    withContext(Dispatchers.IO) {
+                        saveContact(context, resolved)
+                    }
+                    Log.d("QRHelpers", "Verified and stamped internet identity onto existing contact ${existingContact.sessionCode}")
+                }
             }
             Log.d(
                 "QRHelpers",
@@ -1737,13 +1746,7 @@ fun connectUsingQr(
                         return@launch
                     }
                 }
-                withContext(Dispatchers.IO) {
-                    if (originalSessionContact != null) {
-                        saveContact(context, originalSessionContact)
-                    } else {
-                        deleteContact(context, data.sessionCode)
-                    }
-                }
+                restoreOriginalClassicContact()
                 Log.w("QRHelpers", "Bonded probe fallback exhausted without successful handshake")
             }
             finishWithBleFallbackOrFailure(

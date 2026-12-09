@@ -153,6 +153,37 @@ fun observeContact(context: Context, sessionCode: String): Flow<Contact?> =
  * contact_received). Leave null on bookkeeping saves (identity restores, synthetic contacts,
  * auto-saves) so they never count. Only a save that creates a new row logs the event.
  */
+/**
+ * Central identity-pinning guard shared by every Room contact write path.
+ * Never allows silently replacing a contact's pinned internet account (peerUid) or public key
+ * (peerPublicKey). Explicit TOFU key-rotation updates for the SAME peerUid carry
+ * peerKeyChanged=true and remain permitted.
+ */
+private fun enforcePinnedIdentity(incoming: Contact, existing: Contact?): Contact {
+    if (existing == null) return incoming
+    val incomingUid = incoming.peerUid.trim()
+    val incomingKey = incoming.peerPublicKey.trim()
+    val uidBlocked = existing.peerUid.isNotBlank() && incomingUid.isNotBlank() && incomingUid != existing.peerUid
+    val sameUidExplicitKeyChange =
+        existing.peerUid.isNotBlank() &&
+            incomingUid == existing.peerUid &&
+            incoming.peerKeyChanged
+    val keyBlocked =
+        existing.peerPublicKey.isNotBlank() &&
+            incomingKey.isNotBlank() &&
+            incomingKey != existing.peerPublicKey &&
+            !sameUidExplicitKeyChange
+    return if (uidBlocked || keyBlocked) {
+        incoming.copy(
+            peerUid = existing.peerUid,
+            peerPublicKey = existing.peerPublicKey,
+            peerKeyChanged = existing.peerKeyChanged,
+        )
+    } else {
+        incoming
+    }
+}
+
 fun saveContact(
     context: Context,
     contact: Contact,
@@ -179,8 +210,9 @@ fun saveContact(
     )
     val existingRow = contactDao(appContext).getContactBySessionCode(normalizedContact.sessionCode)
     val existing = existingRow?.toContact()
+    val identityGuardedIncoming = enforcePinnedIdentity(normalizedContact, existing)
     val mergedContact = mergeVerifiedTrust(
-        incoming = normalizedContact,
+        incoming = identityGuardedIncoming,
         existing = existing
     ).let { merged ->
         // Keep the peer's number sticky: writes that construct a fresh Contact (e.g. a nearby
@@ -200,9 +232,17 @@ fun saveContact(
             Analytics.contactAdded(method = analyticsSource, transport = normalizedTransport)
         }
     }
-    if (requiresLockedHighRange(normalizedContact)) {
+    if (requiresLockedHighRange(identityGuardedIncoming)) {
         P2pGattServerService.ensureHosting(appContext)
     }
+}
+
+/**
+ * Exact rollback helper used when a speculative classic Bluetooth handshake fails, restoring the
+ * contact's exact pre-handshake key and offline version (even if it was an internet-only or v1 row).
+ */
+fun restoreContactAfterFailedHandshake(context: Context, original: Contact) {
+    contactDao(context.applicationContext).saveContact(original.toEntity())
 }
 
 fun markContactVerified(
@@ -307,8 +347,12 @@ suspend fun saveBleContactAndMigrateLegacySession(
         // A migrated legacy contact is not a new add — only a save with no prior row anywhere counts.
         isNewContact = existingTarget == null && sourceContacts.isEmpty()
 
+        val guardedTarget = enforcePinnedIdentity(
+            normalizedTarget,
+            existingTarget ?: sourceContacts.firstOrNull { it.peerUid.isNotBlank() || it.peerPublicKey.isNotBlank() }
+        )
         finalizedContact = mergePreferredContact(
-            target = normalizedTarget,
+            target = guardedTarget,
             existingTarget = existingTarget,
             sourceContacts = sourceContacts
         )

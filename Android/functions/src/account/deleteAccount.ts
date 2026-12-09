@@ -177,6 +177,11 @@ export const deleteAccountAndData = onCall(
       summary.deletedDocs += hashes.length;
     });
 
+    // Release any reserved username owned by this account so deleted accounts don't squat handles.
+    await step("usernames", () =>
+      purgeQuery(() => db.collection("usernames").where("uid", "==", uid))
+    );
+
     // ── 2. Identity, keys and push routing ───────────────────────────────────
     // signalPreKeys and messagingTokens carry subcollections (one-time prekey pools, per-device
     // tokens), so they need recursiveDelete rather than a doc delete.

@@ -123,4 +123,31 @@ final class QrContactIntroductionTests: XCTestCase {
         let records = try JSONDecoder().decode([ContactRecord].self, from: LocalEncryptedFileStore.read(from: url).data)
         XCTAssertTrue(records.isEmpty)
     }
+
+    func testUpsertBleContactCannotSilentlyRebindPinnedIdentityBySessionCode() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("contacts.enc")
+        let store = ContactStore(persistenceURL: url)
+        await store.waitUntilLoaded()
+        let trusted = store.upsertBleContact(
+            name: "Trusted Peer", sessionCode: "SCAN01", aesKeyBase64: qrKey, offlineKeyVersion: 2,
+            isVerified: true, verifiedIdentityKey: "trusted-device", verifiedAt: Date(),
+            remoteSessionCode: "SCAN01", remotePlatform: .ios, bleShareId: nil,
+            lastKnownBleAddress: nil, remoteDeviceId: "trusted-device",
+            peerUid: "trusted-uid", peerPublicKey: "trusted-pub"
+        )
+        let attackerKey = Data(repeating: 9, count: 32).base64EncodedString()
+        let after = store.upsertBleContact(
+            name: "Attacker", sessionCode: "SCAN01", aesKeyBase64: attackerKey, offlineKeyVersion: 2,
+            isVerified: false, remoteSessionCode: "SCAN01", remotePlatform: .ios, bleShareId: nil,
+            lastKnownBleAddress: nil, remoteDeviceId: nil,
+            peerUid: "attacker-uid", peerPublicKey: "attacker-pub"
+        )
+        XCTAssertEqual(after.id, trusted.id)
+        XCTAssertEqual(after.peerUid, "trusted-uid")
+        XCTAssertEqual(after.peerPublicKey, "trusted-pub")
+        XCTAssertEqual(after.aesKeyBase64, qrKey)
+        XCTAssertEqual(after.name, "Trusted Peer")
+    }
 }

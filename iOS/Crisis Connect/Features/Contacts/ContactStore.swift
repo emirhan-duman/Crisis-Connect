@@ -851,8 +851,13 @@ final class ContactStore: ObservableObject {
                 )
 
                 let reusesRetiredKey = mergedRecord.offlineRepairRequired && !canonicalKey.isEmpty && mergedRecord.aesKeyBase64 == canonicalKey
-                let acceptsIncomingTrust = incomingTrusted && !reusesRetiredKey
-                mergedRecord.name = name
+                let identityAllowed = QrContactIntroduction.canBindIdentity(
+                    existing: mergedRecord,
+                    peerUid: normalizedPeerUid,
+                    peerPublicKey: normalizedPeerPublicKey
+                )
+                let acceptsIncomingTrust = identityAllowed && incomingTrusted && !reusesRetiredKey
+                mergedRecord.name = identityAllowed ? name : mergedRecord.name
                 mergedRecord.sessionCode = normalizedSession
                 mergedRecord.isVerified = acceptsIncomingTrust || preservedTrust.isVerified
                 mergedRecord.verifiedIdentityKey = acceptsIncomingTrust
@@ -862,8 +867,9 @@ final class ContactStore: ObservableObject {
                     ? (verifiedAt ?? preservedTrust.verifiedAt ?? now)
                     : preservedTrust.verifiedAt
                 mergedRecord.remoteSessionCode = normalizedRemoteSession ?? mergedRecord.remoteSessionCode
-                // Internet-only QR imports cannot reactivate a legacy key or replace a fresh pairing.
-                if !canonicalKey.isEmpty, !reusesRetiredKey, offlineKeyVersion >= 2 || mergedRecord.aesKeyBase64.isEmpty {
+                // Internet-only QR imports cannot reactivate a legacy key or replace a fresh pairing,
+                // and mismatched identities may never overwrite an existing contact's key or account.
+                if identityAllowed, !canonicalKey.isEmpty, !reusesRetiredKey, offlineKeyVersion >= 2 || mergedRecord.aesKeyBase64.isEmpty {
                     mergedRecord.aesKeyBase64 = canonicalKey
                     mergedRecord.offlineKeyVersion = offlineKeyVersion
                 }
@@ -872,9 +878,11 @@ final class ContactStore: ObservableObject {
                 mergedRecord.bleShareId = normalizedShareId ?? mergedRecord.bleShareId
                 mergedRecord.lastKnownBleAddress = normalizedAddress ?? mergedRecord.lastKnownBleAddress
                 mergedRecord.remoteDeviceId = normalizedDeviceId ?? mergedRecord.remoteDeviceId
-                mergedRecord.peerUid = normalizedPeerUid ?? mergedRecord.peerUid
-                mergedRecord.peerPublicKey = normalizedPeerPublicKey ?? mergedRecord.peerPublicKey
-                mergedRecord.peerPhotoUrl = normalizedPeerPhotoUrl ?? mergedRecord.peerPhotoUrl
+                if identityAllowed {
+                    mergedRecord.peerUid = normalizedPeerUid ?? mergedRecord.peerUid
+                    mergedRecord.peerPublicKey = normalizedPeerPublicKey ?? mergedRecord.peerPublicKey
+                    mergedRecord.peerPhotoUrl = normalizedPeerPhotoUrl ?? mergedRecord.peerPhotoUrl
+                }
                 mergedRecord.lastUpdated = now
 
                 next = next.enumerated().compactMap { index, record in
@@ -984,22 +992,15 @@ final class ContactStore: ObservableObject {
             var next = storedContacts
             let index = next.firstIndex {
                 $0.peerUid?.caseInsensitiveCompare(normalizedPeerUid) == .orderedSame
-            } ?? next.firstIndex {
-                $0.sessionCode.caseInsensitiveCompare(normalizedSession) == .orderedSame
-                    || ($0.remoteSessionCode?.caseInsensitiveCompare(normalizedSession) == .orderedSame)
             } ?? next.firstIndex { candidate in
-                // Heal a QR/manual/legacy-BLE contact that has NO internet identity yet by matching
-                // on name (Android saveInternetContactFromQr parity). Without this the receiver
-                // spawned a duplicate "Contact" for the peer's uid, and the user's original thread —
-                // the one they type in — stayed supportsInternet=false forever. Only ever adopts a
-                // contact whose peerUid is blank, so it can never hijack an established identity.
-                guard let incomingName,
-                      (candidate.peerUid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
-                      candidate.isAuthorityBridge != true else { return false }
-                return candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .caseInsensitiveCompare(incomingName) == .orderedSame
+                let sessionMatch = candidate.sessionCode.caseInsensitiveCompare(normalizedSession) == .orderedSame
+                    || (candidate.remoteSessionCode?.caseInsensitiveCompare(normalizedSession) == .orderedSame)
+                guard sessionMatch else { return false }
+                let existingUid = candidate.peerUid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return existingUid.isEmpty || existingUid == normalizedPeerUid
             }
             if let index {
+                let existingUid = next[index].peerUid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let previousKey = next[index].peerPublicKey?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !previousKey.isEmpty, previousKey != normalizedPeerKey {
@@ -1007,8 +1008,10 @@ final class ContactStore: ObservableObject {
                     // new phone — or impersonation. Flag it for the safety-number warning.
                     next[index].peerKeyChanged = true
                 }
-                next[index].peerUid = normalizedPeerUid
-                next[index].peerPublicKey = normalizedPeerKey
+                if existingUid.isEmpty || existingUid == normalizedPeerUid {
+                    next[index].peerUid = normalizedPeerUid
+                    next[index].peerPublicKey = normalizedPeerKey
+                }
                 if let normalizedPhoto { next[index].peerPhotoUrl = normalizedPhoto }
                 if let peerIsChild { next[index].peerIsChild = peerIsChild }
                 // Offline-bridge input stays sticky: only backfill a missing number, and a

@@ -1,0 +1,222 @@
+rules_version = '2';
+
+// Firebase Storage rules for Crisis Connect.
+// The only client-writable path is the per-user avatar. Writes are gated by
+// the user's Firestore profile: they must have a real role (not the default
+// "user") AND be affiliated with an organization/agency. This matches the
+// gate in firestore.rules so mobile clients without a role can never push
+// images to the bucket, regardless of which platform they upload from.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Demo credentials are intentionally read-only across every Storage path,
+    // regardless of any role or organization fields on the demo user's profile.
+    function isDemoUser() {
+      return isSignedIn() && request.auth.uid == "8blrCEoszTWBVWb3lA1TnbSn7aJ3";
+    }
+
+    function userProfile(uid) {
+      return firestore.get(
+        /databases/(default)/documents/users/$(uid)
+      ).data;
+    }
+
+    function isAdminRole(roleValue) {
+      return roleValue is string && roleValue.lower() == "admin";
+    }
+
+    function isAuthorityRole(roleValue) {
+      return roleValue is string && roleValue.lower() == "authority";
+    }
+
+    function isFieldTeamRole(roleValue) {
+      return roleValue is string
+        && roleValue.lower() in ["fieldteam", "field-team", "field_team"];
+    }
+
+    function orgRoleDeniesDashboard(profile) {
+      return ("orgRole" in profile)
+        && profile.orgRole is map
+        && ("permissions" in profile.orgRole)
+        && profile.orgRole.permissions is map
+        && ("dashboard" in profile.orgRole.permissions)
+        && profile.orgRole.permissions.dashboard == false
+        && !isAdminRole(profile.role)
+        && !isAuthorityRole(profile.role)
+        && !(("superAdmin" in profile) && profile.superAdmin == true)
+        && !(("platformAdmin" in profile) && profile.platformAdmin == true)
+        && !(("globalDashboardAccess" in profile) && profile.globalDashboardAccess == true);
+    }
+
+    // Mirrors Firestore hasPanelReadAccess: Dashboard revocation closes web access, while verified
+    // Android/iOS rescue profiles (admin/field-team) retain their supported AuthorityChat path.
+    function hasPanelMessagingAccess(uid) {
+      let profile = userProfile(uid);
+      return isSignedIn() && (
+        (
+          (isAuthorityRole(profile.role) || isAdminRole(profile.role) || isFieldTeamRole(profile.role))
+          && (
+            !("dashboardAccess" in profile)
+            || profile.dashboardAccess == true
+            || profile.dashboardAccess == 1
+            || (
+              profile.dashboardAccess is string
+              && profile.dashboardAccess.lower() in ["true", "1", "yes", "on", "enabled"]
+            )
+          )
+          && !orgRoleDeniesDashboard(profile)
+        )
+        || (
+          (isAdminRole(profile.role) || isFieldTeamRole(profile.role))
+          && ("verified" in profile)
+          && profile.verified == true
+        )
+      );
+    }
+
+    function hasAssignedRole(profile) {
+      return ("role" in profile)
+        && profile.role is string
+        && profile.role.size() > 0
+        && profile.role.lower() != "user";
+    }
+
+    function hasOrgAffiliation(profile) {
+      return (("agency" in profile) && profile.agency is string && profile.agency.size() > 0)
+        || (("agencyName" in profile) && profile.agencyName is string && profile.agencyName.size() > 0)
+        || (("agencyKey" in profile) && profile.agencyKey is string && profile.agencyKey.size() > 0)
+        || (("agencySlug" in profile) && profile.agencySlug is string && profile.agencySlug.size() > 0)
+        || (("authority" in profile) && profile.authority is string && profile.authority.size() > 0)
+        || (("institution" in profile) && profile.institution is string && profile.institution.size() > 0)
+        || (("organization" in profile) && profile.organization is string && profile.organization.size() > 0);
+    }
+
+    function canWriteOwnAvatar(uid) {
+      return isSignedIn()
+        && !isDemoUser()
+        && request.auth.uid == uid
+        && hasAssignedRole(userProfile(uid))
+        && hasOrgAffiliation(userProfile(uid));
+    }
+
+    // Org-affiliated (role + agency) dashboard member — the same gate as avatars, reused for the
+    // encrypted message-attachment blobs below.
+    function isOrgMember() {
+      return isSignedIn()
+        && !isDemoUser()
+        && hasAssignedRole(userProfile(request.auth.uid))
+        && hasOrgAffiliation(userProfile(request.auth.uid));
+    }
+
+    function isImageUnder2MB() {
+      return request.resource.size > 0
+        && request.resource.size < 2 * 1024 * 1024
+        && request.resource.contentType is string
+        && request.resource.contentType.matches("image/(jpeg|jpg|png|webp)");
+    }
+
+    // Avatars may include personal or operational affiliation details; do not
+    // expose them globally to every signed-in account.
+    match /users/{uid}/avatar.jpg {
+      allow read: if !isDemoUser() && isSignedIn() && request.auth.uid == uid;
+      allow write: if !isDemoUser() && canWriteOwnAvatar(uid) && isImageUnder2MB();
+      allow delete: if !isDemoUser() && isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Encrypted message attachments. Each object is AES-GCM ciphertext sealed with a PER-FILE random
+    // key that lives only inside the message's encrypted descriptor (see lib/messaging/attachments.ts)
+    // — not with the channel key, which an earlier version of this comment claimed and which is now
+    // true only of blobs written before that change.
+    //
+    // `isOrgMember()` is deliberately the whole gate, and it is wider than the audience of any one
+    // file. It cannot be narrowed here: the path is keyed by the UPLOADER's uid and carries no
+    // channel or conversation identity, so there is nothing for a rule to match a reader against, and
+    // scoping by panel would break cross-panel attachments — the recipient is in a DIFFERENT panel by
+    // definition. Confidentiality therefore rests on the per-file key, not on this rule. Narrowing it
+    // properly needs the object path to carry the channel, which is a migration, not a rule edit.
+    //
+    // Objects are immutable (no update) and self-cleanup on account deletion.
+    match /messageAttachments/{uid}/{fileId} {
+      // Retired shared-key message blobs. The path has no conversation binding, so the rules layer
+      // cannot prove the reader is an intended recipient. MLS-v2 uses authorityMessageAttachments.
+      allow read, write: if false;
+    }
+
+    // MLS-v2 attachments carry the canonical conversation id in their object path. Unlike the
+    // legacy namespace above, Storage can therefore enforce the same exact participant boundary as
+    // Firestore before returning even the opaque AES-GCM ciphertext. The independent per-file key
+    // inside MLS plaintext remains the confidentiality boundary and protects backups/operators too.
+    match /authorityMessageAttachments/{conversationId}/{uid}/{fileId} {
+      function conversation() {
+        return firestore.get(
+          /databases/(default)/documents/authorityMlsV2/$(conversationId)
+        ).data;
+      }
+
+      function isConversationParticipant() {
+        return isSignedIn()
+          && !isDemoUser()
+          && hasPanelMessagingAccess(request.auth.uid)
+          && conversationId.matches("am2_[A-Za-z0-9_-]{43}")
+          && conversation().version == 2
+          && conversation().participants is list
+          && conversation().participants.size() == 2
+          && request.auth.uid in conversation().participants;
+      }
+
+      allow read: if isConversationParticipant();
+      allow create: if !isDemoUser()
+        && isConversationParticipant()
+        && request.auth.uid == uid
+        && fileId.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89AaBb][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}")
+        && request.resource.size > 0
+        && request.resource.size < 30 * 1024 * 1024
+        && request.resource.contentType == "application/octet-stream";
+      allow update: if false;
+      allow delete: if !isDemoUser()
+        && isConversationParticipant() && request.auth.uid == uid;
+    }
+
+    // Encrypted agenda attachments (dashboard Agenda: events / tasks / notes). Each object is AES-GCM
+    // ciphertext sealed with a PER-FILE random key (see lib/messaging/agenda-attachments.ts) that
+    // lives only inside the E2E item payload. Message attachments now work the same way, so this is
+    // no longer the distinction it once was — the note above them explains why the bucket rule is the
+    // wrong place to narrow either. Same shape otherwise: signed-in org members read, a user writes
+    // only under their own uid prefix, objects immutable.
+    match /agendaAttachments/{uid}/{fileId} {
+      allow read: if isOrgMember();
+      allow create: if !isDemoUser()
+        && isSignedIn()
+        && request.auth.uid == uid
+        && isOrgMember()
+        && request.resource.size > 0
+        && request.resource.size < 30 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if !isDemoUser() && isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Field photos use the authenticated dashboard photo API, which reuses the
+    // canonical panel hierarchy authorization and preserves immutable keys.
+    // Direct SDK access cannot express that boundary, so deny it completely.
+    match /assessmentPhotos/{panelId}/{uid}/{fileId} {
+      allow read, write: if false;
+    }
+
+    // Crisis Sentinel model artifacts are fail-closed at the Storage Rules
+    // layer. Verified mobile clients request short-lived signed URLs through
+    // the App Check-enforced getCrisisSentinelModelDownloadUrl callable.
+    match /crisis-sentinel/models/{allModelPaths=**} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // Catch-all: deny everything else by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

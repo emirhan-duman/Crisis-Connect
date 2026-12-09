@@ -329,6 +329,15 @@ private final class LiveContactOnboardingPersistence: ContactOnboardingPersistin
             remoteDeviceId: result.remoteDeviceId,
             verifiedIdentityKey: result.remoteDeviceId
         ) ?? (payload.peerUid?.nilIfEmpty).flatMap { contactStore.contactForPeerUid($0) }
+        if let existing = existingRecord,
+           !QrContactIntroduction.canBindIdentity(
+               existing: existing,
+               peerUid: payload.peerUid,
+               peerPublicKey: payload.peerPublicKey
+           ) {
+            MessagingDiagLog.log("qr add (BLE): rejected identity rebind on existing contact \(existing.sessionCode)")
+            return SavedOnboardingContact(id: existing.id, name: existing.name, alreadyRegistered: true)
+        }
         // Route the upsert into the existing thread's session code so upsertBleContact merges
         // in place (preserving that record's id/thread) instead of inserting a fresh row.
         let upsertSessionCode = existingRecord?.sessionCode ?? canonicalSessionCode
@@ -380,34 +389,45 @@ private final class LiveContactOnboardingPersistence: ContactOnboardingPersistin
         let name = (payload.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = name.isEmpty ? fallbackName : name
 
-        // Reuse an existing thread if we already have this peer (added via the directory or
-        // auto-created from an incoming message) so re-scanning its QR heals that contact instead of
-        // forking a second thread. Never overwrite a pinned identity with a different public key,
-        // and never persist an unverified offline AES key on an internet-only contact.
-        let existingByPeerUid = contactStore.contactForPeerUid(peerUid)
-        if let existing = existingByPeerUid,
-           let pinnedKey = existing.peerPublicKey, !pinnedKey.isEmpty, pinnedKey != peerKey {
-            MessagingDiagLog.log("qr add: rejected internet contact update due to pinned key mismatch for peer=\(peerUid.prefix(8))")
-            return nil
+        // Reuse an existing thread if we already have this peer (by peerUid OR by session code)
+        // so re-scanning its QR heals that contact instead of forking a second thread. Never
+        // overwrite a pinned identity with a different account or public key, never hijack a
+        // keyless/mismatched legacy BLE contact, and never persist an unverified offline AES key.
+        let existingContact = contactStore.contactForPeerUid(peerUid)
+            ?? (remoteSessionCode.isEmpty ? nil : contactStore.contactForRemoteSessionCode(remoteSessionCode))
+        if let existing = existingContact {
+            guard QrContactIntroduction.canBindIdentity(existing: existing, peerUid: peerUid, peerPublicKey: peerKey) else {
+                MessagingDiagLog.log("qr add: rejected internet contact update due to pinned identity mismatch for peer=\(peerUid.prefix(8))")
+                return nil
+            }
+            let alreadyPinnedSamePeer = existing.peerUid == peerUid && existing.peerPublicKey == peerKey
+            if !alreadyPinnedSamePeer {
+                // Healing an older contact without a pinned internet identity requires matching its
+                // own previously paired v2+ offline key.
+                guard existing.offlineKeyVersion >= 2, !existing.aesKeyBase64.isEmpty, existing.aesKeyBase64 == key else {
+                    MessagingDiagLog.log("qr add: rejected internet contact hijack of legacy contact \(existing.sessionCode)")
+                    return nil
+                }
+            }
         }
         // No BLE handshake happened, so there is no verified device id/address — key the contact by
         // the existing thread's session code when we found one, else by its remote session code
         // (always present in a QR), else by the peer uid. peerUid + peerPublicKey make it
         // internet-capable (supportsInternet). Routing through the existing session code makes
         // upsertBleContact merge the QR fields into that record in place rather than insert a duplicate.
-        let canonicalSessionCode = existingByPeerUid?.sessionCode
+        let canonicalSessionCode = existingContact?.sessionCode
             ?? (remoteSessionCode.isEmpty ? peerUid : remoteSessionCode)
         let record = contactStore.upsertBleContact(
             name: resolvedName,
             sessionCode: canonicalSessionCode,
-            aesKeyBase64: existingByPeerUid?.aesKeyBase64 ?? "",
-            offlineKeyVersion: existingByPeerUid?.offlineKeyVersion ?? 1,
-            isVerified: existingByPeerUid?.isVerified ?? false,
+            aesKeyBase64: existingContact?.aesKeyBase64 ?? "",
+            offlineKeyVersion: existingContact?.offlineKeyVersion ?? 1,
+            isVerified: existingContact?.isVerified ?? false,
             remoteSessionCode: remoteSessionCode.nilIfEmpty,
             remotePlatform: ContactRemotePlatform.normalize(payload.platform),
             bleShareId: payload.shareId,
-            lastKnownBleAddress: existingByPeerUid?.lastKnownBleAddress,
-            remoteDeviceId: existingByPeerUid?.remoteDeviceId,
+            lastKnownBleAddress: existingContact?.lastKnownBleAddress,
+            remoteDeviceId: existingContact?.remoteDeviceId,
             peerUid: peerUid,
             peerPublicKey: peerKey,
             analyticsSource: "qr_internet"
@@ -419,7 +439,7 @@ private final class LiveContactOnboardingPersistence: ContactOnboardingPersistin
             isVerified: false
         )
         MessagingDiagLog.log("qr add: BLE verify failed but saved internet contact peer=\(peerUid.prefix(8))")
-        return SavedOnboardingContact(id: record.id, name: record.name, alreadyRegistered: existingByPeerUid != nil)
+        return SavedOnboardingContact(id: record.id, name: record.name, alreadyRegistered: existingContact != nil)
     }
 
     func announceIdentity(for saved: SavedOnboardingContact, payload: ContactQRPayload) {

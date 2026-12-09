@@ -4,6 +4,20 @@ import CryptoKit
 /// Byte-compatible with Android's QR introduction. The capability authorizes an add,
 /// while the relay envelope independently authenticates the sender's account/key.
 enum QrContactIntroduction {
+    /// Shared identity-pinning guard used by both QR introductions and central contact persistence.
+    /// Never allows silently replacing a contact's pinned account or public key.
+    static func canBindIdentity(existing: ContactRecord, peerUid: String?, peerPublicKey: String?) -> Bool {
+        let incomingUid = (peerUid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let incomingKey = (peerPublicKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pinned = existing.peerUid, !pinned.isEmpty, !incomingUid.isEmpty, pinned != incomingUid {
+            return false
+        }
+        if let pinned = existing.peerPublicKey, !pinned.isEmpty, !incomingKey.isEmpty, pinned != incomingKey {
+            return false
+        }
+        return true
+    }
+
     static func resolve(
         sender: String, owner: String, publicKey: String, payload: [String: Any]?,
         existing: ContactRecord?, activeQrKeyBase64: String?, fallbackName: String,
@@ -13,9 +27,8 @@ enum QrContactIntroduction {
         let code = (payload?["rsc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let proof = payload?["binding"] as? String ?? ""
         guard !sender.isEmpty, sender != owner, !publicKey.isEmpty, !code.isEmpty, code.utf16.count <= 128 else { return nil }
-        if let existing {
-            if let pinned = existing.peerUid, !pinned.isEmpty, pinned != sender { return nil }
-            if let pinned = existing.peerPublicKey, !pinned.isEmpty, pinned != publicKey { return nil }
+        if let existing, !canBindIdentity(existing: existing, peerUid: sender, peerPublicKey: publicKey) {
+            return nil
         }
         // A new live QR must never rebind an unrelated old contact (even one with no stored key)
         // by session-code collision. Existing contacts may only be healed with their own paired key.

@@ -1685,13 +1685,10 @@ service cloud.firestore {
         && request.resource.data.ciphertext is string
         && request.resource.data.ciphertext.size() <= 24000
         && (validV1Create() || validV2Create()));
-      // Recipients may attach delivery/read receipts; ciphertext stays immutable.
-      allow update: if !isDemoUser() && (isSignedIn()
-        && resource.data.recipientUid == request.auth.uid
-        && request.resource.data.senderUid == resource.data.senderUid
-        && request.resource.data.recipientUid == resource.data.recipientUid
-        && request.resource.data.ciphertext == resource.data.ciphertext);
-      allow delete: if !isDemoUser() && (isMessageParticipant());
+      // Message delivery/acknowledgement and deletion are handled exclusively
+      // server-side via Cloud Functions (Admin SDK), so senders cannot retract
+      // queued messages or forge HA delivery receipts.
+      allow update, delete: if false;
     }
 
     match /{panelCollection}/{panelId} {

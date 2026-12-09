@@ -4,6 +4,7 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { normalizePhone, hashIdentifier } from "./identityKeys";
+import { requireUid } from "../certificates/callerRole";
 import {
   callingCodeOf,
   enforcePumpingRiskGate,
@@ -46,14 +47,6 @@ function ipThrottleKey(request: CallableRequest): string | null {
   const ip = request.rawRequest?.ip;
   if (!ip) return null;
   return "ip:" + crypto.createHash("sha256").update(`otp-ip:${ip}`).digest("base64url").slice(0, 24);
-}
-
-function requireUid(request: CallableRequest): string {
-  const uid = request.auth?.uid;
-  if (!uid) {
-    throw new HttpsError("unauthenticated", "Sign-in required.");
-  }
-  return uid;
 }
 
 interface TwilioVerifyResponse {
