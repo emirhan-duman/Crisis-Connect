@@ -45,7 +45,7 @@ cp keystore.properties.example keystore.properties
 > BLE features require a physical device. Use an emulator for UI-only changes.
 
 ### iOS
-**Requirements:** Xcode 16+, iOS 17+ deployment target
+**Requirements:** Xcode 26+, iOS 17+ deployment target
 
 > **Public-build limitations:** A clean public checkout cannot currently link or run the full Xcode test plan unchanged. `SignalFfi.xcframework` must be built from the matching upstream `libsignal` version, and the experimental `OrangeMlsWorker.xcframework` cannot currently be rebuilt entirely from the public mirror because its Rust crate is absent. Resolving SPM dependencies alone does not complete setup.
 >
