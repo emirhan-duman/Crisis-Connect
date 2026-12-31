@@ -60,7 +60,7 @@ cp "Crisis Connect/GoogleService-Info.plist.example" "Crisis Connect/GoogleServi
 1. Replace `GoogleService-Info.plist` with your Firebase config
 2. Update URL schemes in `Config/Info.plist`
 3. Follow the native-library prerequisites in [`iOS/README.md`](./iOS/README.md#prebuilt-binaries-are-not-committed) before opening `Crisis Connect.xcodeproj` in Xcode and resolving SPM dependencies
-4. For public source syntax and project metadata checks without the native `.xcframework` libraries, run `./iOS/Scripts/ci-validate.sh`
+4. For public source syntax and project metadata checks without the native `.xcframework` libraries, run `./Scripts/ci-validate.sh`
 
 > BLE features require a physical device. Simulator-compatible checks do not cover BLE hardware behavior.
 
@@ -135,6 +135,7 @@ cd Android
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:lintDebug
 # iOS (public source syntax and project metadata validation)
+cd ..
 ./iOS/Scripts/ci-validate.sh
 
 # iOS (full Xcode test plan — requires the native dependencies in iOS/README.md)
