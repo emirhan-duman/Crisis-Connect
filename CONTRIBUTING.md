@@ -45,8 +45,11 @@ cp keystore.properties.example keystore.properties
 > BLE features require a physical device. Use an emulator for UI-only changes.
 
 ### iOS
-
 **Requirements:** Xcode 16+, iOS 17+ deployment target
+
+> **Public-build limitations:** A clean public checkout cannot currently link or run the full Xcode test plan unchanged. `SignalFfi.xcframework` must be built from the matching upstream `libsignal` version, and the experimental `OrangeMlsWorker.xcframework` cannot currently be rebuilt entirely from the public mirror because its Rust crate is absent. Resolving SPM dependencies alone does not complete setup.
+>
+> See [`iOS/README.md`](./iOS/README.md#prebuilt-binaries-are-not-committed) for native-library prerequisites and [`iOS/README.md`](./iOS/README.md#continuous-integration) for what public CI validates.
 
 ```bash
 cd Crisis-Connect/iOS
@@ -56,7 +59,10 @@ cp "Crisis Connect/GoogleService-Info.plist.example" "Crisis Connect/GoogleServi
 
 1. Replace `GoogleService-Info.plist` with your Firebase config
 2. Update URL schemes in `Config/Info.plist`
-3. Open `Crisis Connect.xcodeproj` in Xcode, resolve SPM dependencies, and build
+3. Follow the native-library prerequisites in [`iOS/README.md`](./iOS/README.md#prebuilt-binaries-are-not-committed) before opening `Crisis Connect.xcodeproj` in Xcode and resolving SPM dependencies
+4. For public source syntax and project metadata checks without the native `.xcframework` libraries, run `./iOS/Scripts/ci-validate.sh`
+
+> BLE features require a physical device. Simulator-compatible checks do not cover BLE hardware behavior.
 
 ### Firebase Backend
 
@@ -128,11 +134,15 @@ Ensure all existing tests pass:
 cd Android
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:lintDebug
+# iOS (public source syntax and project metadata validation)
+./iOS/Scripts/ci-validate.sh
 
-# iOS
+# iOS (full Xcode test plan — requires the native dependencies in iOS/README.md)
 cd iOS
 xcodebuild test -scheme "Crisis Connect" -destination "platform=iOS Simulator,name=iPhone 16"
 ```
+
+> `./iOS/Scripts/ci-validate.sh` (run by `.github/workflows/ios-ci.yml`) validates source syntax and project metadata rather than running the full app build and test plan. Running `xcodebuild test` locally requires the native `.xcframework` libraries documented in [`iOS/README.md`](./iOS/README.md#prebuilt-binaries-are-not-committed), and BLE testing still requires a physical device. 
 
 ### Writing Tests
 
