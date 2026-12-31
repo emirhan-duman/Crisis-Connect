@@ -196,6 +196,7 @@ Use the **Bug Report** issue template. Include:
 - Steps to reproduce
 - Expected vs. actual behavior
 - Screenshots or logs if applicable
+- For controlled two-Android offline messaging trials, copy [`docs/BLE_COMPATIBILITY_TEST_TEMPLATE.md`](./docs/BLE_COMPATIBILITY_TEST_TEMPLATE.md) (leave the template itself unfilled as `NOT RUN`). Running the trial requires two physical Android devices; writing or updating this documentation template does not.
 
 ### Feature Requests
 
