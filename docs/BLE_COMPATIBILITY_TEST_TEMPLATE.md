@@ -19,7 +19,7 @@
 
 ## Report Metadata
 
-- **Report status:** `NOT RUN` *(change only after running the trial)*
+- **Report status:** `NOT RUN` *(leave the blank template marked `NOT RUN`; update this banner in your report copy when you record results)*
 - **Test date (YYYY-MM-DD):** 
 - **Tester / contributor:** 
 - **Source commit (if applicable):** 
@@ -56,6 +56,23 @@ Use `NOT RUN`, `PASS`, `FAIL`, or `BLOCKED` for each row. Separate **what this s
 | 2 | **Receiver screen locked** | Whether the same exchange succeeds, fails, is delayed, or is blocked when the receiver's screen is locked. Do not assume background delivery is guaranteed. | | `NOT RUN` | | |
 | 3 | **Controlled Bluetooth-off/on interruption** | Exact steps, observed UI state, and what happens after reconnection. Record any required manual recovery rather than prescribing an unverified outcome. | | `NOT RUN` | | |
 
+### Scenario Steps (What to Do on Each Phone & What to Record)
+
+1. **Both apps in the foreground**
+   - **Phone A (sender) & Phone B (receiver):** Disable Wi-Fi and mobile data, enable Bluetooth, and keep both screens unlocked with the app open in the foreground.
+   - **Action:** Pair locally via QR code and send one short synthetic text message from A to B, then from B to A.
+   - **Record:** Pairing result, whether each message arrived, visible UI state on both phones, and any errors or delays.
+
+2. **Receiver screen locked**
+   - **Phone A (sender):** Keep unlocked in the foreground.
+   - **Phone B (receiver):** Lock the screen after pairing (do not assume background delivery is guaranteed).
+   - **Action:** Send a short synthetic text message from A to B, wait briefly, then unlock B and inspect the app.
+   - **Record:** Whether delivery occurred while locked, after unlock, failed, or was blocked; exact UI state and notifications seen on B.
+
+3. **Controlled Bluetooth-off/on interruption**
+   - **Phone A & Phone B:** Start paired in the foreground with Bluetooth enabled.
+   - **Action:** Toggle Bluetooth **off** on Phone B (note which phone toggled it), attempt to send a synthetic text message from A to B, then toggle Bluetooth back **on**.
+   - **Record:** Observed UI state while Bluetooth is off, whether reconnection happens automatically or requires manual recovery after turning Bluetooth back on, and whether the pending/retried message arrives.
 ---
 
 ## Reproduction Steps
